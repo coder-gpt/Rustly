@@ -124,6 +124,15 @@ struct RowBtn(Entity);
 #[derive(Component)]
 struct MainCam;
 
+#[derive(Component)]
+struct GizmoRoot;
+#[derive(Component)]
+struct GizmoLinear;
+#[derive(Component)]
+struct GizmoTip;
+#[derive(Component)]
+struct GizmoRing;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyTarget {
     Name,
@@ -359,7 +368,7 @@ pub fn main() {
         .init_resource::<Hud>()
         .init_resource::<Scripts>()
         .init_resource::<ViewTouches>()
-        .add_systems(Startup, (setup_world, setup_ui))
+        .add_systems(Startup, (setup_world, setup_gizmos, setup_ui))
         .add_systems(
             Update,
             (
@@ -374,7 +383,7 @@ pub fn main() {
                 run_scripts,
                 camera_and_gizmo_drag,
                 pick_object,
-                draw_gizmos,
+                update_gizmos,
                 sync_materials,
                 fit_render_target,
             ),
@@ -547,6 +556,110 @@ fn setup_world(
     editor.selected = Some(cube_e);
     editor.counter = 3;
     info!("Tap an object to select. Use Move/Size/Rotate modes to drag gizmos.");
+}
+
+fn setup_gizmos(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    let mat_x = mats.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.2, 0.2),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+    let mat_y = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.2, 1.0, 0.3),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+    let mat_z = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.25, 0.55, 1.0),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+
+    let shaft_x = meshes.add(Cuboid::new(1.5, 0.05, 0.05));
+    let shaft_y = meshes.add(Cuboid::new(0.05, 1.5, 0.05));
+    let shaft_z = meshes.add(Cuboid::new(0.05, 0.05, 1.5));
+    let tip_box = meshes.add(Cuboid::new(0.22, 0.22, 0.22));
+    let ring_mesh = meshes.add(Torus::new(0.025, 1.25));
+
+    commands
+        .spawn((GizmoRoot, Transform::default(), Visibility::Hidden))
+        .with_children(|p| {
+            // Linear axis shafts (Move & Size)
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_x),
+                MeshMaterial3d(mat_x.clone()),
+                Transform::from_xyz(0.75, 0.0, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_y),
+                MeshMaterial3d(mat_y.clone()),
+                Transform::from_xyz(0.0, 0.75, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_z),
+                MeshMaterial3d(mat_z.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.75),
+                Visibility::Inherited,
+            ));
+
+            // End handles (Move & Size)
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box.clone()),
+                MeshMaterial3d(mat_x.clone()),
+                Transform::from_xyz(1.55, 0.0, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box.clone()),
+                MeshMaterial3d(mat_y.clone()),
+                Transform::from_xyz(0.0, 1.55, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box),
+                MeshMaterial3d(mat_z.clone()),
+                Transform::from_xyz(0.0, 0.0, 1.55),
+                Visibility::Inherited,
+            ));
+
+            // Rotation rings (Rotate)
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh.clone()),
+                MeshMaterial3d(mat_x),
+                Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                Visibility::Hidden,
+            ));
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh.clone()),
+                MeshMaterial3d(mat_y),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh),
+                MeshMaterial3d(mat_z),
+                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                Visibility::Hidden,
+            ));
+        });
 }
 
 // ---------------------------------------------------------------- UI building
@@ -821,7 +934,7 @@ fn setup_ui(mut commands: Commands) {
         })
         .id();
 
-    // output panel (bottom-center/right, clear of left-bottom properties & right-top hierarchy)
+    // output panel
     refs.out_panel = commands
         .spawn((
             Node {
@@ -1016,10 +1129,10 @@ fn rebuild_list(
     refs: Res<UiRefs>,
     objs: Query<(Entity, &Obj)>,
     added: Query<Entity, Added<Obj>>,
-    removed: RemovedComponents<Obj>,
+    mut removed: RemovedComponents<Obj>,
     mut last_sel: Local<Option<Entity>>,
 ) {
-    let mut changed = !added.is_empty() || !removed.is_empty();
+    let mut changed = !added.is_empty() || removed.read().next().is_some();
     if *last_sel != editor.selected {
         *last_sel = editor.selected;
         changed = true;
@@ -1468,44 +1581,57 @@ fn camera_and_gizmo_drag(
     }
 }
 
-fn draw_gizmos(editor: Res<Editor>, objs: Query<(&Transform, &Obj)>, mut gizmos: Gizmos) {
-    let Some(sel) = editor.selected else { return };
-    let Ok((t, o)) = objs.get(sel) else { return };
-    let p = t.translation;
-    let len = 1.6;
-    let rx = Color::srgb(1.0, 0.25, 0.25);
-    let gy = Color::srgb(0.25, 1.0, 0.35);
-    let bz = Color::srgb(0.3, 0.55, 1.0);
+fn update_gizmos(
+    editor: Res<Editor>,
+    objs: Query<(&Transform, &Obj), Without<GizmoRoot>>,
+    mut root: Query<(&mut Transform, &mut Visibility), With<GizmoRoot>>,
+    mut linear: Query<&mut Visibility, (With<GizmoLinear>, Without<GizmoRoot>, Without<GizmoTip>, Without<GizmoRing>)>,
+    mut tips: Query<&mut Visibility, (With<GizmoTip>, Without<GizmoRoot>, Without<GizmoLinear>, Without<GizmoRing>)>,
+    mut rings: Query<&mut Visibility, (With<GizmoRing>, Without<GizmoRoot>, Without<GizmoLinear>, Without<GizmoTip>)>,
+) {
+    let Ok((mut rt, mut rvis)) = root.single_mut() else { return };
+    let Some(sel) = editor.selected else {
+        *rvis = Visibility::Hidden;
+        return;
+    };
+    let Ok((t, o)) = objs.get(sel) else {
+        *rvis = Visibility::Hidden;
+        return;
+    };
 
-    match editor.mode {
-        GizmoMode::Select => {
-            gizmos.line(p, p + Vec3::X * 0.8, rx);
-            gizmos.line(p, p + Vec3::Y * 0.8, gy);
-            gizmos.line(p, p + Vec3::Z * 0.8, bz);
+    *rvis = Visibility::Inherited;
+    rt.translation = t.translation;
+    rt.rotation = if editor.mode == GizmoMode::Rotate {
+        euler_quat(o.euler)
+    } else {
+        Quat::IDENTITY
+    };
+    rt.scale = if editor.mode == GizmoMode::Select {
+        Vec3::splat(0.55)
+    } else {
+        Vec3::ONE
+    };
+
+    let show_linear = matches!(editor.mode, GizmoMode::Select | GizmoMode::Move | GizmoMode::Size);
+    let show_tips = matches!(editor.mode, GizmoMode::Move | GizmoMode::Size);
+    let show_rings = editor.mode == GizmoMode::Rotate;
+
+    for mut v in &mut linear {
+        let want = if show_linear { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
         }
-        GizmoMode::Move => {
-            gizmos.line(p, p + Vec3::X * len, rx);
-            gizmos.line(p, p + Vec3::Y * len, gy);
-            gizmos.line(p, p + Vec3::Z * len, bz);
+    }
+    for mut v in &mut tips {
+        let want = if show_tips { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
         }
-        GizmoMode::Size => {
-            let hx = p + Vec3::X * len;
-            let hy = p + Vec3::Y * len;
-            let hz = p + Vec3::Z * len;
-            gizmos.line(p, hx, rx);
-            gizmos.line(p, hy, gy);
-            gizmos.line(p, hz, bz);
-            let s = 0.14;
-            gizmos.line(hx - Vec3::splat(s), hx + Vec3::splat(s), rx);
-            gizmos.line(hy - Vec3::splat(s), hy + Vec3::splat(s), gy);
-            gizmos.line(hz - Vec3::splat(s), hz + Vec3::splat(s), bz);
-        }
-        GizmoMode::Rotate => {
-            let rot = euler_quat(o.euler);
-            let r = 1.25;
-            gizmos.circle(Isometry3d::new(p, rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)), r, rx);
-            gizmos.circle(Isometry3d::new(p, rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), r, gy);
-            gizmos.circle(Isometry3d::new(p, rot), r, bz);
+    }
+    for mut v in &mut rings {
+        let want = if show_rings { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
         }
     }
 }
