@@ -1,0 +1,1541 @@
+use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::log::{BoxedLayer, LogPlugin};
+use bevy::prelude::*;
+use bevy::render::camera::RenderTarget;
+use bevy::render::render_asset::RenderAssetUsages;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::settings::{InstanceFlags, RenderCreation, WgpuSettings};
+use bevy::render::RenderPlugin;
+use rhai::{Dynamic, Engine, Scope, AST};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use tracing::Subscriber;
+use tracing_subscriber::{layer::Context, Layer};
+
+const BTN: Color = Color::srgba(0.22, 0.25, 0.33, 0.95);
+const BTN_SEL: Color = Color::srgba(0.20, 0.45, 0.75, 0.98);
+const PANEL: Color = Color::srgba(0.07, 0.08, 0.11, 0.86);
+const STEPS: [f32; 4] = [0.1, 0.5, 1.0, 5.0];
+
+const TEMPLATES: [(&str, &str); 5] = [
+    ("Spin", "ry += 90.0 * dt;"),
+    (
+        "Bob",
+        "if !(\"y0\" in state) { state.y0 = y; }\ny = state.y0 + sin(time * 2.0) * 0.5;",
+    ),
+    (
+        "Orbit",
+        "if !(\"cx\" in state) { state.cx = x; state.cz = z; }\nx = state.cx + cos(time) * 3.0;\nz = state.cz + sin(time) * 3.0;",
+    ),
+    (
+        "Pulse",
+        "let s = 1.0 + sin(time * 4.0) * 0.3;\nsx = s;\nsy = s;\nsz = s;",
+    ),
+    (
+        "Wander",
+        "if !(\"d\" in state) { state.d = 0.0; }\nstate.d += dt;\nx += cos(state.d) * dt * 2.0;\nz += sin(state.d * 1.3) * dt * 2.0;",
+    ),
+];
+
+// ---------------------------------------------------------------- data
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+enum Kind {
+    Cube,
+    Sphere,
+    Plane,
+    Light,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ObjectData {
+    name: String,
+    kind: Kind,
+    pos: [f32; 3],
+    euler: [f32; 3],
+    scale: [f32; 3],
+    color: [f32; 3],
+    script: String,
+}
+
+#[derive(Component, Clone)]
+struct Obj {
+    name: String,
+    kind: Kind,
+    color: [f32; 3],
+    euler: Vec3, // degrees
+    script: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Pos(usize),
+    Rot(usize),
+    Scale(usize),
+    Col(usize),
+}
+
+#[derive(Component, Clone, Copy)]
+struct Adjust(Field, f32);
+
+#[derive(Component, Clone, Copy)]
+enum Tool {
+    Play,
+    Add(Kind),
+    Delete,
+    Dup,
+    Save,
+    Load,
+    Slot,
+    Output,
+    Step,
+    Rename,
+    EditScript,
+    Template,
+    ClearScript,
+    ListUp,
+    ListDown,
+}
+
+#[derive(Clone, Copy)]
+enum KeyAct {
+    Char(char),
+    Space,
+    Enter,
+    Back,
+    Shift,
+    Done,
+}
+#[derive(Component, Clone, Copy)]
+struct KeyBtn(KeyAct);
+#[derive(Component)]
+struct RowBtn(Entity);
+#[derive(Component)]
+struct MainCam;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyTarget {
+    Name,
+    Script,
+}
+
+enum Action {
+    Add(Kind),
+    Delete,
+    Duplicate,
+    Play,
+    Stop,
+    Save,
+    Load,
+    Template,
+    ClearScript,
+}
+
+#[derive(Resource)]
+struct Editor {
+    selected: Option<Entity>,
+    playing: bool,
+    time: f32,
+    restore: HashMap<Entity, (Vec3, Vec3, Vec3)>,
+    actions: Vec<Action>,
+    counter: u32,
+    slot: u32,
+    step_idx: usize,
+    list_dirty: bool,
+    list_offset: usize,
+    kb: Option<KeyTarget>,
+    shift: bool,
+    show_output: bool,
+    tmpl: usize,
+}
+
+#[derive(Resource, Default)]
+struct Hud {
+    fps: f32,
+}
+
+#[derive(Resource)]
+struct Orbit {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    target: Vec3,
+}
+
+#[derive(Resource, Default)]
+struct ViewTouches {
+    ids: Vec<u64>,
+    starts: HashMap<u64, (Vec2, f32)>,
+    tap: Option<Vec2>,
+}
+
+#[derive(Resource)]
+struct GameTarget(Handle<Image>);
+
+#[derive(Resource)]
+struct UiRefs {
+    play_label: Entity,
+    slot_label: Entity,
+    step_label: Entity,
+    fps_text: Entity,
+    name_text: Entity,
+    script_text: Entity,
+    kb_preview: Entity,
+    kb_panel: Entity,
+    out_panel: Entity,
+    out_text: Entity,
+    list_root: Entity,
+    values: Vec<(Field, Entity)>,
+    key_labels: Vec<(char, Entity)>,
+}
+impl Default for UiRefs {
+    fn default() -> Self {
+        let p = Entity::PLACEHOLDER;
+        Self {
+            play_label: p,
+            slot_label: p,
+            step_label: p,
+            fps_text: p,
+            name_text: p,
+            script_text: p,
+            kb_preview: p,
+            kb_panel: p,
+            out_panel: p,
+            out_text: p,
+            list_root: p,
+            values: vec![],
+            key_labels: vec![],
+        }
+    }
+}
+
+// ---------------------------------------------------------------- scripting
+struct ScriptInst {
+    ast: AST,
+    scope: Scope<'static>,
+    base: usize,
+}
+
+#[derive(Resource)]
+struct Scripts {
+    engine: Engine,
+    instances: HashMap<Entity, ScriptInst>,
+}
+
+fn rnd() -> f32 {
+    static S: AtomicU32 = AtomicU32::new(0x1234567);
+    let mut x = S.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    S.store(x, Ordering::Relaxed);
+    (x >> 8) as f32 / 16_777_216.0
+}
+
+impl Default for Scripts {
+    fn default() -> Self {
+        let mut engine = Engine::new();
+        engine.set_max_operations(300_000);
+        engine.on_print(|s| push_log(format!("[print] {s}")));
+        engine.register_fn("rand", |a: f32, b: f32| a + (b - a) * rnd());
+        Self { engine, instances: HashMap::new() }
+    }
+}
+
+fn new_scope(t: &Transform, o: &Obj) -> Scope<'static> {
+    let mut s = Scope::new();
+    s.push("x", t.translation.x);
+    s.push("y", t.translation.y);
+    s.push("z", t.translation.z);
+    s.push("rx", o.euler.x);
+    s.push("ry", o.euler.y);
+    s.push("rz", o.euler.z);
+    s.push("sx", t.scale.x);
+    s.push("sy", t.scale.y);
+    s.push("sz", t.scale.z);
+    s.push("dt", 0.0f32);
+    s.push("time", 0.0f32);
+    s.push("state", rhai::Map::new());
+    s
+}
+
+fn num(s: &Scope, name: &str) -> Option<f32> {
+    let d: Dynamic = s.get_value(name)?;
+    d.as_float().ok().or_else(|| d.as_int().ok().map(|i| i as f32))
+}
+
+// ---------------------------------------------------------------- console log capture
+static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn push_log(line: String) {
+    if let Ok(mut l) = LOGS.lock() {
+        l.push(line.chars().take(200).collect());
+        let n = l.len();
+        if n > 300 {
+            l.drain(0..n - 300);
+        }
+    }
+}
+
+struct MsgVisitor(String);
+impl tracing::field::Visit for MsgVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+struct ConsoleLayer;
+impl<S: Subscriber> Layer<S> for ConsoleLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        let mut v = MsgVisitor(String::new());
+        event.record(&mut v);
+        push_log(format!("[{}] {}", event.metadata().level(), v.0));
+    }
+}
+fn console_layer(_app: &mut App) -> Option<BoxedLayer> {
+    Some(Box::new(ConsoleLayer))
+}
+
+// ---------------------------------------------------------------- app
+#[bevy_main]
+pub fn main() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        push_log(format!("[PANIC] {info}"));
+        prev(info);
+    }));
+    App::new()
+        .add_plugins(
+            DefaultPlugins
+                .set(RenderPlugin {
+                    render_creation: RenderCreation::Automatic(WgpuSettings {
+                        instance_flags: InstanceFlags::empty(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(LogPlugin { custom_layer: console_layer, ..default() }),
+        )
+        .insert_resource(AmbientLight { color: Color::WHITE, brightness: 900.0, ..default() })
+        .insert_resource(Editor {
+            selected: None,
+            playing: false,
+            time: 0.0,
+            restore: HashMap::new(),
+            actions: vec![],
+            counter: 0,
+            slot: 1,
+            step_idx: 1,
+            list_dirty: true,
+            list_offset: 0,
+            kb: None,
+            shift: false,
+            show_output: false,
+            tmpl: 0,
+        })
+        .insert_resource(Orbit { yaw: 0.6, pitch: 0.5, dist: 9.0, target: Vec3::new(0.0, 0.5, 0.0) })
+        .init_resource::<Hud>()
+        .init_resource::<Scripts>()
+        .init_resource::<ViewTouches>()
+        .add_systems(Startup, (setup_world, setup_ui))
+        .add_systems(
+            Update,
+            (
+                fps_counter,
+                tool_buttons,
+                adjust_buttons,
+                key_buttons,
+                row_buttons,
+                rebuild_list,
+                refresh_ui,
+                apply_actions,
+                run_scripts,
+                orbit_camera,
+                pick_object,
+                sync_materials,
+                fit_render_target,
+            ),
+        )
+        .run();
+}
+
+// ---------------------------------------------------------------- objects
+fn euler_quat(e: Vec3) -> Quat {
+    Quat::from_euler(EulerRot::XYZ, e.x.to_radians(), e.y.to_radians(), e.z.to_radians())
+}
+
+fn default_data(kind: Kind, n: u32) -> ObjectData {
+    let (pos, scale, color) = match kind {
+        Kind::Cube => ([0.0, 0.5, 0.0], [1.0; 3], [0.85, 0.85, 0.85]),
+        Kind::Sphere => ([0.0, 0.5, 0.0], [1.0; 3], [0.9, 0.4, 0.3]),
+        Kind::Plane => ([0.0, 0.0, 0.0], [10.0, 1.0, 10.0], [0.5, 0.55, 0.5]),
+        Kind::Light => ([0.0, 4.0, 0.0], [1.0; 3], [1.0, 1.0, 1.0]),
+    };
+    ObjectData {
+        name: format!("{:?} {}", kind, n),
+        kind,
+        pos,
+        euler: [0.0; 3],
+        scale,
+        color,
+        script: String::new(),
+    }
+}
+
+fn spawn_object(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    mats: &mut Assets<StandardMaterial>,
+    d: &ObjectData,
+) -> Entity {
+    let mesh = match d.kind {
+        Kind::Cube => meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        Kind::Sphere => meshes.add(Sphere::new(0.5).mesh().uv(24, 16)),
+        Kind::Plane => meshes.add(Plane3d::default().mesh().size(1.0, 1.0)),
+        Kind::Light => meshes.add(Sphere::new(0.15).mesh().uv(12, 8)),
+    };
+    let mut m = StandardMaterial {
+        base_color: Color::srgb(d.color[0], d.color[1], d.color[2]),
+        perceptual_roughness: 0.7,
+        ..default()
+    };
+    if d.kind == Kind::Plane {
+        m.double_sided = true;
+        m.cull_mode = None;
+    }
+    if d.kind == Kind::Light {
+        m.unlit = true;
+        m.base_color = Color::srgb(1.0, 0.9, 0.4);
+    }
+    let euler = Vec3::from(d.euler);
+    let mut e = commands.spawn((
+        Obj {
+            name: d.name.clone(),
+            kind: d.kind,
+            color: d.color,
+            euler,
+            script: d.script.clone(),
+        },
+        Mesh3d(mesh),
+        MeshMaterial3d(mats.add(m)),
+        Transform {
+            translation: Vec3::from(d.pos),
+            rotation: euler_quat(euler),
+            scale: Vec3::from(d.scale),
+        },
+    ));
+    if d.kind == Kind::Light {
+        e.insert(PointLight {
+            intensity: 800_000.0,
+            range: 40.0,
+            shadows_enabled: false,
+            color: Color::srgb(d.color[0], d.color[1], d.color[2]),
+            ..default()
+        });
+    }
+    e.id()
+}
+
+fn collect_scene<'a>(it: impl Iterator<Item = (&'a Obj, &'a Transform)>) -> Vec<ObjectData> {
+    it.map(|(o, t)| ObjectData {
+        name: o.name.clone(),
+        kind: o.kind,
+        pos: t.translation.to_array(),
+        euler: o.euler.to_array(),
+        scale: t.scale.to_array(),
+        color: o.color,
+        script: o.script.clone(),
+    })
+    .collect()
+}
+
+fn scene_path(slot: u32) -> PathBuf {
+    let dir = if cfg!(target_os = "android") {
+        "/data/data/com.example.rustengine/files"
+    } else {
+        "."
+    };
+    let _ = std::fs::create_dir_all(dir);
+    PathBuf::from(dir).join(format!("scene{slot}.json"))
+}
+
+// ---------------------------------------------------------------- startup
+fn setup_world(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut editor: ResMut<Editor>,
+) {
+    // 3D world is drawn into a smaller texture that is stretched over the screen (fast on phones)
+    let mut target = Image::new_fill(
+        Extent3d { width: 960, height: 432, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Bgra8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    target.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+    let target = images.add(target);
+    commands.insert_resource(GameTarget(target.clone()));
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            target: RenderTarget::Image(target.clone().into()),
+            order: -1,
+            clear_color: ClearColorConfig::Custom(Color::srgb(0.53, 0.72, 0.92)),
+            ..default()
+        },
+        Tonemapping::None,
+        DebandDither::Disabled,
+        Msaa::Off,
+        MainCam,
+        Transform::from_xyz(0.0, 6.0, 10.0),
+    ));
+    commands.spawn((Camera2d, Msaa::Off)); // draws the UI
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode::new(target),
+        GlobalZIndex(-10),
+    ));
+
+    commands.spawn((
+        DirectionalLight { illuminance: 3500.0, shadows_enabled: false, ..default() },
+        Transform::from_xyz(4.0, 10.0, 6.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+
+    // starting scene
+    let mut ground = default_data(Kind::Plane, 0);
+    ground.name = "Ground".into();
+    ground.scale = [20.0, 1.0, 20.0];
+    spawn_object(&mut commands, &mut meshes, &mut mats, &ground);
+    let mut cube = default_data(Kind::Cube, 0);
+    cube.name = "Cube".into();
+    cube.color = [0.2, 0.5, 0.9];
+    let cube_e = spawn_object(&mut commands, &mut meshes, &mut mats, &cube);
+    let mut light = default_data(Kind::Light, 0);
+    light.name = "Light".into();
+    light.pos = [3.0, 4.0, 2.0];
+    spawn_object(&mut commands, &mut meshes, &mut mats, &light);
+    editor.selected = Some(cube_e);
+    editor.counter = 3;
+    info!("Tap an object to select it. Drag to orbit, pinch to zoom.");
+}
+
+// ---------------------------------------------------------------- UI building
+fn btn(p: &mut ChildSpawnerCommands, label: &str, comp: impl Bundle, w: f32) -> Entity {
+    let mut id = Entity::PLACEHOLDER;
+    p.spawn((
+        Button,
+        comp,
+        Node {
+            width: Val::Px(w),
+            height: Val::Px(30.0),
+            margin: UiRect::all(Val::Px(2.0)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(BTN),
+        BorderRadius::all(Val::Px(5.0)),
+    ))
+    .with_children(|b| {
+        id = b
+            .spawn((
+                Text::new(label),
+                TextFont { font_size: 13.0, ..default() },
+                TextColor(Color::WHITE),
+            ))
+            .id();
+    });
+    id
+}
+
+fn small_btn(p: &mut ChildSpawnerCommands, label: &str, comp: impl Bundle) {
+    p.spawn((
+        Button,
+        comp,
+        Node {
+            width: Val::Px(22.0),
+            height: Val::Px(26.0),
+            margin: UiRect::all(Val::Px(1.0)),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            ..default()
+        },
+        BackgroundColor(BTN),
+        BorderRadius::all(Val::Px(4.0)),
+    ))
+    .with_child((
+        Text::new(label),
+        TextFont { font_size: 14.0, ..default() },
+        TextColor(Color::WHITE),
+    ));
+}
+
+fn label_text(s: &str, size: f32) -> impl Bundle {
+    (Text::new(s), TextFont { font_size: size, ..default() }, TextColor(Color::WHITE))
+}
+
+fn stepper(p: &mut ChildSpawnerCommands, refs: &mut UiRefs, f: Field) {
+    p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() })
+        .with_children(|r| {
+            small_btn(r, "-", Adjust(f, -1.0));
+            let id = r
+                .spawn((
+                    Text::new("-"),
+                    TextFont { font_size: 12.0, ..default() },
+                    TextColor(Color::WHITE),
+                    Node { width: Val::Px(38.0), ..default() },
+                ))
+                .id();
+            refs.values.push((f, id));
+            small_btn(r, "+", Adjust(f, 1.0));
+        });
+}
+
+fn key_row(p: &mut ChildSpawnerCommands, refs: &mut UiRefs, chars: &str) {
+    p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+        for c in chars.chars() {
+            let id = btn(r, &c.to_string(), KeyBtn(KeyAct::Char(c)), 30.0);
+            refs.key_labels.push((c, id));
+        }
+    });
+}
+
+fn setup_ui(mut commands: Commands) {
+    let mut refs = UiRefs::default();
+
+    // top bar
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Px(40.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            GlobalZIndex(5),
+        ))
+        .with_children(|p| {
+            refs.play_label = btn(p, "Play", Tool::Play, 62.0);
+            btn(p, "+Cube", Tool::Add(Kind::Cube), 54.0);
+            btn(p, "+Sphere", Tool::Add(Kind::Sphere), 62.0);
+            btn(p, "+Plane", Tool::Add(Kind::Plane), 58.0);
+            btn(p, "+Light", Tool::Add(Kind::Light), 56.0);
+            btn(p, "Delete", Tool::Delete, 54.0);
+            btn(p, "Dup", Tool::Dup, 40.0);
+            btn(p, "Save", Tool::Save, 46.0);
+            btn(p, "Load", Tool::Load, 46.0);
+            refs.slot_label = btn(p, "Slot 1", Tool::Slot, 54.0);
+            btn(p, "Output", Tool::Output, 54.0);
+            refs.fps_text = p
+                .spawn((
+                    Text::new(""),
+                    TextFont { font_size: 12.0, ..default() },
+                    TextColor(Color::WHITE),
+                    Node { margin: UiRect::left(Val::Px(8.0)), ..default() },
+                ))
+                .id();
+        });
+
+    // left panel: objects
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(42.0),
+                width: Val::Px(150.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            GlobalZIndex(5),
+        ))
+        .with_children(|p| {
+            p.spawn(label_text("Objects", 13.0));
+            refs.list_root = p
+                .spawn(Node { flex_direction: FlexDirection::Column, ..default() })
+                .id();
+            p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+                btn(r, "Up", Tool::ListUp, 62.0);
+                btn(r, "Down", Tool::ListDown, 62.0);
+            });
+        });
+
+    // right panel: inspector
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(0.0),
+                top: Val::Px(42.0),
+                width: Val::Px(280.0),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            GlobalZIndex(5),
+        ))
+        .with_children(|p| {
+            p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() })
+                .with_children(|r| {
+                    refs.name_text = r
+                        .spawn((
+                            Text::new(""),
+                            TextFont { font_size: 14.0, ..default() },
+                            TextColor(Color::WHITE),
+                            Node { width: Val::Px(190.0), overflow: Overflow::clip(), ..default() },
+                        ))
+                        .id();
+                    btn(r, "Rename", Tool::Rename, 66.0);
+                });
+            for (letter, mk) in [("P", 0), ("R", 1), ("S", 2), ("C", 3)] {
+                p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() })
+                    .with_children(|r| {
+                        r.spawn((
+                            Text::new(letter),
+                            TextFont { font_size: 13.0, ..default() },
+                            TextColor(Color::srgb(0.7, 0.8, 1.0)),
+                            Node { width: Val::Px(14.0), ..default() },
+                        ));
+                        for i in 0..3 {
+                            let f = match mk {
+                                0 => Field::Pos(i),
+                                1 => Field::Rot(i),
+                                2 => Field::Scale(i),
+                                _ => Field::Col(i),
+                            };
+                            stepper(r, &mut refs, f);
+                        }
+                    });
+            }
+            p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+                refs.step_label = btn(r, "Step 0.5", Tool::Step, 64.0);
+                btn(r, "Script", Tool::EditScript, 54.0);
+                btn(r, "Tmpl", Tool::Template, 46.0);
+                btn(r, "Clear", Tool::ClearScript, 46.0);
+            });
+            refs.script_text = p
+                .spawn((
+                    Text::new(""),
+                    TextFont { font_size: 11.0, ..default() },
+                    TextColor(Color::srgb(0.8, 1.0, 0.8)),
+                    Node { height: Val::Px(56.0), overflow: Overflow::clip(), ..default() },
+                ))
+                .id();
+        });
+
+    // keyboard
+    refs.kb_panel = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                padding: UiRect::all(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.06, 0.09, 0.97)),
+            GlobalZIndex(8),
+            Visibility::Hidden,
+        ))
+        .with_children(|p| {
+            refs.kb_preview = p
+                .spawn((
+                    Text::new(""),
+                    TextFont { font_size: 12.0, ..default() },
+                    TextColor(Color::srgb(0.6, 0.9, 1.0)),
+                ))
+                .id();
+            key_row(p, &mut refs, "1234567890");
+            key_row(p, &mut refs, "qwertyuiop");
+            key_row(p, &mut refs, "asdfghjkl");
+            p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+                btn(r, "Shift", KeyBtn(KeyAct::Shift), 52.0);
+                for c in "zxcvbnm".chars() {
+                    let id = btn(r, &c.to_string(), KeyBtn(KeyAct::Char(c)), 30.0);
+                    refs.key_labels.push((c, id));
+                }
+                btn(r, "Back", KeyBtn(KeyAct::Back), 52.0);
+            });
+            key_row(p, &mut refs, "(){}[];:.,=+-");
+            key_row(p, &mut refs, "*/<>\"'_!%&|^?");
+            p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+                btn(r, "Space", KeyBtn(KeyAct::Space), 150.0);
+                btn(r, "Enter", KeyBtn(KeyAct::Enter), 60.0);
+                btn(r, "Done", KeyBtn(KeyAct::Done), 60.0);
+            });
+        })
+        .id();
+
+    // output panel
+    refs.out_panel = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(156.0),
+                bottom: Val::Px(8.0),
+                width: Val::Px(520.0),
+                height: Val::Px(140.0),
+                padding: UiRect::all(Val::Px(6.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.8)),
+            GlobalZIndex(6),
+            Visibility::Hidden,
+        ))
+        .with_children(|p| {
+            refs.out_text = p
+                .spawn((
+                    Text::new(""),
+                    TextFont { font_size: 11.0, ..default() },
+                    TextColor(Color::srgb(0.8, 1.0, 0.8)),
+                ))
+                .id();
+        })
+        .id();
+
+    commands.insert_resource(refs);
+}
+
+// ---------------------------------------------------------------- UI logic
+fn fps_counter(time: Res<Time>, mut hud: ResMut<Hud>) {
+    let dt = time.delta_secs();
+    if dt > 0.0 {
+        hud.fps = if hud.fps == 0.0 { 1.0 / dt } else { hud.fps * 0.95 + (1.0 / dt) * 0.05 };
+    }
+}
+
+fn tool_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &Tool), Changed<Interaction>>) {
+    for (i, t) in &q {
+        if *i != Interaction::Pressed {
+            continue;
+        }
+        let playing = editor.playing;
+        match *t {
+            Tool::Play => editor.actions.push(if playing { Action::Stop } else { Action::Play }),
+            Tool::Add(k) => editor.actions.push(Action::Add(k)),
+            Tool::Delete => editor.actions.push(Action::Delete),
+            Tool::Dup => editor.actions.push(Action::Duplicate),
+            Tool::Save => editor.actions.push(Action::Save),
+            Tool::Load => editor.actions.push(Action::Load),
+            Tool::Slot => editor.slot = editor.slot % 3 + 1,
+            Tool::Output => editor.show_output = !editor.show_output,
+            Tool::Step => editor.step_idx = (editor.step_idx + 1) % STEPS.len(),
+            Tool::Rename | Tool::EditScript => {
+                if editor.selected.is_some() {
+                    editor.kb = Some(if matches!(*t, Tool::Rename) { KeyTarget::Name } else { KeyTarget::Script });
+                } else {
+                    info!("Select an object first.");
+                }
+            }
+            Tool::Template => editor.actions.push(Action::Template),
+            Tool::ClearScript => editor.actions.push(Action::ClearScript),
+            Tool::ListUp => {
+                editor.list_offset = editor.list_offset.saturating_sub(1);
+                editor.list_dirty = true;
+            }
+            Tool::ListDown => {
+                editor.list_offset += 1;
+                editor.list_dirty = true;
+            }
+        }
+    }
+}
+
+fn adjust(editor: &Editor, f: Field, dir: f32, o: &mut Obj, t: &mut Transform) {
+    let step = STEPS[editor.step_idx];
+    match f {
+        Field::Pos(i) => t.translation[i] += dir * step,
+        Field::Rot(i) => {
+            o.euler[i] += dir * step * 10.0;
+            t.rotation = euler_quat(o.euler);
+        }
+        Field::Scale(i) => t.scale[i] = (t.scale[i] + dir * step).max(0.05),
+        Field::Col(i) => o.color[i] = (o.color[i] + dir * step * 0.2).clamp(0.0, 1.0),
+    }
+}
+
+fn adjust_buttons(
+    time: Res<Time>,
+    editor: Res<Editor>,
+    btns: Query<(Entity, &Interaction, &Adjust)>,
+    mut objs: Query<(&mut Obj, &mut Transform)>,
+    mut hold: Local<(Option<Entity>, f32)>,
+) {
+    let Some(sel) = editor.selected else { return };
+    let mut pressed = None;
+    for (e, i, a) in &btns {
+        if *i == Interaction::Pressed {
+            pressed = Some((e, *a));
+        }
+    }
+    match pressed {
+        None => {
+            hold.0 = None;
+            hold.1 = 0.0;
+        }
+        Some((e, a)) => {
+            let apply = if hold.0 != Some(e) {
+                hold.0 = Some(e);
+                hold.1 = 0.0;
+                true
+            } else {
+                hold.1 += time.delta_secs();
+                if hold.1 > 0.45 {
+                    hold.1 = 0.3;
+                    true
+                } else {
+                    false
+                }
+            };
+            if apply {
+                if let Ok((mut o, mut t)) = objs.get_mut(sel) {
+                    adjust(&editor, a.0, a.1, &mut o, &mut t);
+                }
+            }
+        }
+    }
+}
+
+fn key_buttons(
+    mut editor: ResMut<Editor>,
+    q: Query<(&Interaction, &KeyBtn), Changed<Interaction>>,
+    mut objs: Query<&mut Obj>,
+) {
+    for (i, k) in &q {
+        if *i != Interaction::Pressed {
+            continue;
+        }
+        let (Some(sel), Some(target)) = (editor.selected, editor.kb) else { continue };
+        let shift = editor.shift;
+        match k.0 {
+            KeyAct::Shift => {
+                editor.shift = !shift;
+                continue;
+            }
+            KeyAct::Done => {
+                editor.kb = None;
+                editor.list_dirty = true;
+                continue;
+            }
+            _ => {}
+        }
+        let Ok(mut obj) = objs.get_mut(sel) else { continue };
+        if target == KeyTarget::Name && matches!(k.0, KeyAct::Enter) {
+            editor.kb = None;
+            editor.list_dirty = true;
+            continue;
+        }
+        let field: &mut String = match target {
+            KeyTarget::Name => &mut obj.name,
+            KeyTarget::Script => &mut obj.script,
+        };
+        match k.0 {
+            KeyAct::Char(c) => field.push(if shift { c.to_ascii_uppercase() } else { c }),
+            KeyAct::Space => field.push(' '),
+            KeyAct::Enter => field.push('\n'),
+            KeyAct::Back => {
+                field.pop();
+            }
+            _ => {}
+        }
+        if target == KeyTarget::Name {
+            editor.list_dirty = true;
+        }
+    }
+}
+
+fn row_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &RowBtn), Changed<Interaction>>) {
+    for (i, r) in &q {
+        if *i == Interaction::Pressed {
+            editor.selected = Some(r.0);
+            editor.list_dirty = true;
+        }
+    }
+}
+
+fn rebuild_list(
+    mut commands: Commands,
+    mut editor: ResMut<Editor>,
+    refs: Res<UiRefs>,
+    objs: Query<(Entity, &Obj)>,
+    mut last_count: Local<usize>,
+) {
+    let n = objs.iter().count();
+    if !editor.list_dirty && n == *last_count {
+        return;
+    }
+    editor.list_dirty = false;
+    *last_count = n;
+    let mut rows: Vec<(Entity, String)> = objs.iter().map(|(e, o)| (e, o.name.clone())).collect();
+    rows.sort_by_key(|(e, _)| e.to_bits());
+    let max_off = rows.len().saturating_sub(6);
+    if editor.list_offset > max_off {
+        editor.list_offset = max_off;
+    }
+    let off = editor.list_offset;
+    let sel = editor.selected;
+    commands.entity(refs.list_root).despawn_related::<Children>();
+    commands.entity(refs.list_root).with_children(|p| {
+        for (e, name) in rows.into_iter().skip(off).take(6) {
+            p.spawn((
+                Button,
+                RowBtn(e),
+                Node {
+                    width: Val::Px(140.0),
+                    height: Val::Px(26.0),
+                    margin: UiRect::all(Val::Px(1.0)),
+                    padding: UiRect::horizontal(Val::Px(6.0)),
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(if sel == Some(e) { BTN_SEL } else { BTN }),
+                BorderRadius::all(Val::Px(4.0)),
+            ))
+            .with_child(label_text(&name, 12.0));
+        }
+    });
+}
+
+fn field_text(f: Field, o: &Obj, t: &Transform) -> String {
+    match f {
+        Field::Pos(i) => format!("{:.2}", t.translation[i]),
+        Field::Rot(i) => format!("{:.0}", o.euler[i]),
+        Field::Scale(i) => format!("{:.2}", t.scale[i]),
+        Field::Col(i) => format!("{:.2}", o.color[i]),
+    }
+}
+
+fn set(q: &mut Query<&mut Text>, e: Entity, s: String) {
+    if let Ok(mut t) = q.get_mut(e) {
+        if t.0 != s {
+            t.0 = s;
+        }
+    }
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let v: Vec<char> = s.chars().collect();
+    let start = v.len().saturating_sub(n);
+    v[start..].iter().collect::<String>().replace('\n', " / ")
+}
+
+fn refresh_ui(
+    time: Res<Time>,
+    refs: Res<UiRefs>,
+    editor: Res<Editor>,
+    hud: Res<Hud>,
+    objs: Query<(&Obj, &Transform)>,
+    mut texts: Query<&mut Text>,
+    mut vis: Query<&mut Visibility>,
+    mut acc: Local<f32>,
+) {
+    *acc += time.delta_secs();
+    let slow = *acc > 0.4;
+    if slow {
+        *acc = 0.0;
+    }
+    let sel = editor.selected.and_then(|e| objs.get(e).ok());
+
+    set(&mut texts, refs.play_label, (if editor.playing { "Stop" } else { "Play" }).to_string());
+    set(&mut texts, refs.slot_label, format!("Slot {}", editor.slot));
+    set(&mut texts, refs.step_label, format!("Step {}", STEPS[editor.step_idx]));
+
+    for (f, id) in &refs.values {
+        let s = match sel {
+            Some((o, t)) => field_text(*f, o, t),
+            None => "-".to_string(),
+        };
+        set(&mut texts, *id, s);
+    }
+    let name = match sel {
+        Some((o, _)) => format!("{} ({:?})", o.name, o.kind),
+        None => "Tap an object".to_string(),
+    };
+    set(&mut texts, refs.name_text, name);
+    let script = match sel {
+        Some((o, _)) if !o.script.is_empty() => tail(&o.script, 160),
+        Some(_) => "(no script - use Script or Tmpl)".to_string(),
+        None => String::new(),
+    };
+    set(&mut texts, refs.script_text, script);
+
+    let preview = match (editor.kb, sel) {
+        (Some(KeyTarget::Script), Some((o, _))) => format!("Script: ...{}|", tail(&o.script, 90)),
+        (Some(KeyTarget::Name), Some((o, _))) => format!("Name: {}|", o.name),
+        _ => String::new(),
+    };
+    set(&mut texts, refs.kb_preview, preview);
+    for (c, id) in &refs.key_labels {
+        if c.is_alphabetic() {
+            let ch = if editor.shift { c.to_ascii_uppercase() } else { *c };
+            set(&mut texts, *id, ch.to_string());
+        }
+    }
+
+    if slow {
+        set(&mut texts, refs.fps_text, format!("{:.0} fps", hud.fps));
+        if editor.show_output {
+            if let Ok(logs) = LOGS.lock() {
+                let start = logs.len().saturating_sub(8);
+                let lines: Vec<String> = logs[start..].iter().map(|l| l.chars().take(95).collect()).collect();
+                set(&mut texts, refs.out_text, lines.join("\n"));
+            }
+        }
+    }
+
+    if let Ok(mut v) = vis.get_mut(refs.kb_panel) {
+        let want = if editor.kb.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+    if let Ok(mut v) = vis.get_mut(refs.out_panel) {
+        let want = if editor.show_output { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- actions (add/delete/play/save/load)
+fn apply_actions(
+    mut commands: Commands,
+    mut editor: ResMut<Editor>,
+    mut sc: ResMut<Scripts>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut objs: Query<(Entity, &mut Obj, &mut Transform)>,
+) {
+    if editor.actions.is_empty() {
+        return;
+    }
+    let actions = std::mem::take(&mut editor.actions);
+    for a in actions {
+        match a {
+            Action::Add(kind) => {
+                editor.counter += 1;
+                let d = default_data(kind, editor.counter);
+                let e = spawn_object(&mut commands, &mut meshes, &mut mats, &d);
+                editor.selected = Some(e);
+                editor.list_dirty = true;
+            }
+            Action::Delete => {
+                if let Some(e) = editor.selected.take() {
+                    commands.entity(e).despawn();
+                    sc.instances.remove(&e);
+                    editor.restore.remove(&e);
+                    editor.list_dirty = true;
+                }
+            }
+            Action::Duplicate => {
+                if let Some(e) = editor.selected {
+                    if let Ok((_, o, t)) = objs.get(e) {
+                        let mut d = collect_scene(std::iter::once((&*o, &*t))).remove(0);
+                        d.name = format!("{} copy", d.name);
+                        d.pos[0] += 0.7;
+                        d.pos[2] += 0.7;
+                        let ne = spawn_object(&mut commands, &mut meshes, &mut mats, &d);
+                        editor.selected = Some(ne);
+                        editor.list_dirty = true;
+                    }
+                }
+            }
+            Action::Play => {
+                if editor.playing {
+                    continue;
+                }
+                editor.restore.clear();
+                sc.instances.clear();
+                let mut count = 0;
+                for (e, o, t) in objs.iter() {
+                    editor.restore.insert(e, (t.translation, o.euler, t.scale));
+                    if o.script.trim().is_empty() {
+                        continue;
+                    }
+                    match sc.engine.compile(&o.script) {
+                        Ok(ast) => {
+                            let scope = new_scope(t, o);
+                            let base = scope.len();
+                            sc.instances.insert(e, ScriptInst { ast, scope, base });
+                            count += 1;
+                        }
+                        Err(err) => push_log(format!("[script error] {}: {err}", o.name)),
+                    }
+                }
+                editor.playing = true;
+                editor.time = 0.0;
+                info!("Play: {count} script(s) running");
+            }
+            Action::Stop => {
+                if !editor.playing {
+                    continue;
+                }
+                let restore = std::mem::take(&mut editor.restore);
+                for (e, (p, eu, s)) in restore {
+                    if let Ok((_, mut o, mut t)) = objs.get_mut(e) {
+                        t.translation = p;
+                        t.scale = s;
+                        o.euler = eu;
+                        t.rotation = euler_quat(eu);
+                    }
+                }
+                sc.instances.clear();
+                editor.playing = false;
+                info!("Stopped");
+            }
+            Action::Save => {
+                if editor.playing {
+                    info!("Stop playing before saving.");
+                    continue;
+                }
+                let data = collect_scene(objs.iter().map(|(_, o, t)| (o, t)));
+                let path = scene_path(editor.slot);
+                match serde_json::to_string_pretty(&data) {
+                    Ok(json) => match std::fs::write(&path, json) {
+                        Ok(()) => info!("Saved {} objects to slot {}", data.len(), editor.slot),
+                        Err(e) => warn!("Save failed ({}): {e}", path.display()),
+                    },
+                    Err(e) => warn!("Save failed: {e}"),
+                }
+            }
+            Action::Load => {
+                if editor.playing {
+                    info!("Stop playing before loading.");
+                    continue;
+                }
+                let path = scene_path(editor.slot);
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warn!("Load failed ({}): {e}", path.display());
+                        continue;
+                    }
+                };
+                let data: Vec<ObjectData> = match serde_json::from_str(&text) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("Load failed: bad file: {e}");
+                        continue;
+                    }
+                };
+                for (e, _, _) in objs.iter() {
+                    commands.entity(e).despawn();
+                }
+                for d in &data {
+                    spawn_object(&mut commands, &mut meshes, &mut mats, d);
+                }
+                editor.selected = None;
+                editor.list_dirty = true;
+                info!("Loaded {} objects from slot {}", data.len(), editor.slot);
+            }
+            Action::Template => {
+                if let Some(e) = editor.selected {
+                    if let Ok((_, mut o, _)) = objs.get_mut(e) {
+                        let (name, code) = TEMPLATES[editor.tmpl % TEMPLATES.len()];
+                        o.script = code.to_string();
+                        info!("Template: {name}");
+                        editor.tmpl += 1;
+                    }
+                }
+            }
+            Action::ClearScript => {
+                if let Some(e) = editor.selected {
+                    if let Ok((_, mut o, _)) = objs.get_mut(e) {
+                        o.script.clear();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- scripts running
+fn run_scripts(
+    time: Res<Time>,
+    mut editor: ResMut<Editor>,
+    mut sc: ResMut<Scripts>,
+    mut objs: Query<(Entity, &mut Obj, &mut Transform)>,
+) {
+    if !editor.playing {
+        return;
+    }
+    let dt = time.delta_secs();
+    editor.time += dt;
+    let now = editor.time;
+    let Scripts { engine, instances } = &mut *sc;
+    let mut dead = vec![];
+    for (e, mut obj, mut t) in &mut objs {
+        let Some(inst) = instances.get_mut(&e) else { continue };
+        let sc = &mut inst.scope;
+        sc.set_value("x", t.translation.x);
+        sc.set_value("y", t.translation.y);
+        sc.set_value("z", t.translation.z);
+        sc.set_value("rx", obj.euler.x);
+        sc.set_value("ry", obj.euler.y);
+        sc.set_value("rz", obj.euler.z);
+        sc.set_value("sx", t.scale.x);
+        sc.set_value("sy", t.scale.y);
+        sc.set_value("sz", t.scale.z);
+        sc.set_value("dt", dt);
+        sc.set_value("time", now);
+        match engine.run_ast_with_scope(sc, &inst.ast) {
+            Ok(()) => {
+                let g = |n: &str, d: f32| num(sc, n).filter(|v| v.is_finite()).unwrap_or(d);
+                t.translation = Vec3::new(g("x", t.translation.x), g("y", t.translation.y), g("z", t.translation.z));
+                t.scale = Vec3::new(g("sx", t.scale.x), g("sy", t.scale.y), g("sz", t.scale.z));
+                let ne = Vec3::new(g("rx", obj.euler.x), g("ry", obj.euler.y), g("rz", obj.euler.z));
+                if ne != obj.euler {
+                    obj.euler = ne;
+                    t.rotation = euler_quat(ne);
+                }
+            }
+            Err(err) => {
+                push_log(format!("[script error] {}: {err}", obj.name));
+                dead.push(e);
+            }
+        }
+        sc.rewind(inst.base);
+    }
+    for e in dead {
+        instances.remove(&e);
+    }
+}
+
+// ---------------------------------------------------------------- camera & picking
+fn orbit_camera(
+    time: Res<Time>,
+    touches: Res<Touches>,
+    windows: Query<&Window>,
+    editor: Res<Editor>,
+    mut orbit: ResMut<Orbit>,
+    mut vt: ResMut<ViewTouches>,
+    mut cam: Query<&mut Transform, With<MainCam>>,
+) {
+    let Ok(w) = windows.single() else { return };
+    let (ww, wh) = (w.width(), w.height());
+    let kb_open = editor.kb.is_some();
+    let out_open = editor.show_output;
+    let blocked = |p: Vec2| {
+        p.y < 44.0
+            || p.x < 154.0
+            || p.x > ww - 284.0
+            || (kb_open && p.y > wh - 250.0)
+            || (out_open && p.y > wh - 150.0 && p.x < 680.0)
+    };
+    for t in touches.iter_just_pressed() {
+        if !blocked(t.position()) {
+            vt.ids.push(t.id());
+            vt.starts.insert(t.id(), (t.position(), time.elapsed_secs()));
+        }
+    }
+    for t in touches.iter_just_released() {
+        if let Some((sp, t0)) = vt.starts.remove(&t.id()) {
+            if (t.position() - sp).length() < 14.0 && time.elapsed_secs() - t0 < 0.4 {
+                vt.tap = Some(t.position());
+            }
+        }
+    }
+    for t in touches.iter_just_canceled() {
+        vt.starts.remove(&t.id());
+    }
+    vt.ids.retain(|id| touches.get_pressed(*id).is_some());
+
+    let active: Vec<_> = vt.ids.iter().filter_map(|id| touches.get_pressed(*id)).collect();
+    if active.len() == 1 {
+        let d = active[0].delta();
+        orbit.yaw -= d.x * 0.008;
+        orbit.pitch = (orbit.pitch + d.y * 0.008).clamp(-0.2, 1.5);
+    } else if active.len() >= 2 {
+        let (a, b) = (active[0], active[1]);
+        let prev = (a.previous_position() - b.previous_position()).length();
+        let now = (a.position() - b.position()).length();
+        if prev > 1.0 && now > 1.0 {
+            orbit.dist = (orbit.dist * prev / now).clamp(1.5, 80.0);
+        }
+    }
+
+    if let Ok(mut c) = cam.single_mut() {
+        let rot = Quat::from_euler(EulerRot::YXZ, orbit.yaw, -orbit.pitch, 0.0);
+        c.translation = orbit.target + rot * Vec3::new(0.0, 0.0, orbit.dist);
+        c.rotation = rot;
+    }
+}
+
+fn ray_box(o: Vec3, d: Vec3, h: Vec3) -> Option<f32> {
+    let (mut tmin, mut tmax) = (0.0f32, f32::MAX);
+    for i in 0..3 {
+        if d[i].abs() < 1e-8 {
+            if o[i].abs() > h[i] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[i];
+            let (mut t1, mut t2) = ((-h[i] - o[i]) * inv, (h[i] - o[i]) * inv);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+fn ray_sphere(o: Vec3, d: Vec3, r: f32) -> Option<f32> {
+    let a = d.dot(d);
+    let b = o.dot(d);
+    let c = o.dot(o) - r * r;
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    if t >= 0.0 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn ray_plane(o: Vec3, d: Vec3) -> Option<f32> {
+    if d.y.abs() < 1e-8 {
+        return None;
+    }
+    let t = -o.y / d.y;
+    if t < 0.0 {
+        return None;
+    }
+    let p = o + d * t;
+    if p.x.abs() <= 0.5 && p.z.abs() <= 0.5 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn pick_object(
+    mut vt: ResMut<ViewTouches>,
+    mut editor: ResMut<Editor>,
+    windows: Query<&Window>,
+    cam: Query<&Transform, With<MainCam>>,
+    objs: Query<(Entity, &Transform, &Obj)>,
+) {
+    let Some(p) = vt.tap.take() else { return };
+    let (Ok(w), Ok(c)) = (windows.single(), cam.single()) else { return };
+    let (ww, wh) = (w.width(), w.height());
+    let tan = (std::f32::consts::FRAC_PI_4 * 0.5).tan();
+    let nx = p.x / ww * 2.0 - 1.0;
+    let ny = 1.0 - p.y / wh * 2.0;
+    let dir = (c.rotation * Vec3::new(nx * tan * (ww / wh), ny * tan, -1.0)).normalize();
+    let origin = c.translation;
+
+    let mut best: Option<(Entity, f32)> = None;
+    for (e, t, o) in &objs {
+        let inv = t.compute_matrix().inverse();
+        let lo = inv.transform_point3(origin);
+        let ld = inv.transform_vector3(dir);
+        let hit = match o.kind {
+            Kind::Cube => ray_box(lo, ld, Vec3::splat(0.5)),
+            Kind::Sphere => ray_sphere(lo, ld, 0.5),
+            Kind::Light => ray_sphere(lo, ld, 0.35),
+            Kind::Plane => ray_plane(lo, ld),
+        };
+        if let Some(d) = hit {
+            if best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((e, d));
+            }
+        }
+    }
+    editor.selected = best.map(|(e, _)| e);
+    editor.list_dirty = true;
+}
+
+// ---------------------------------------------------------------- visuals
+fn display_color(o: &Obj, selected: bool) -> Color {
+    if o.kind == Kind::Light {
+        return if selected { Color::srgb(1.0, 1.0, 0.8) } else { Color::srgb(1.0, 0.9, 0.4) };
+    }
+    let k = if selected { 0.35 } else { 0.0 };
+    let c = o.color;
+    Color::srgb(c[0] + (1.0 - c[0]) * k, c[1] + (1.0 - c[1]) * k, c[2] + (1.0 - c[2]) * k)
+}
+
+fn sync_materials(
+    editor: Res<Editor>,
+    mut last: Local<Option<Entity>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    objs: Query<(&Obj, &MeshMaterial3d<StandardMaterial>)>,
+    changed: Query<Entity, Changed<Obj>>,
+    mut lights: Query<&mut PointLight>,
+) {
+    let mut todo: Vec<Entity> = changed.iter().collect();
+    if *last != editor.selected {
+        todo.extend(*last);
+        todo.extend(editor.selected);
+        *last = editor.selected;
+    }
+    for e in todo {
+        let Ok((o, m)) = objs.get(e) else { continue };
+        if let Some(mat) = mats.get_mut(&m.0) {
+            mat.base_color = display_color(o, editor.selected == Some(e));
+        }
+        if o.kind == Kind::Light {
+            if let Ok(mut l) = lights.get_mut(e) {
+                l.color = Color::srgb(o.color[0], o.color[1], o.color[2]);
+            }
+        }
+    }
+}
+
+// keep the low-res render texture the same shape as the screen
+fn fit_render_target(
+    windows: Query<&Window>,
+    target: Res<GameTarget>,
+    mut images: ResMut<Assets<Image>>,
+    mut last: Local<(u32, u32)>,
+) {
+    let Ok(w) = windows.single() else { return };
+    let (pw, ph) = (w.physical_width() as f32, w.physical_height() as f32);
+    if pw < 2.0 || ph < 2.0 {
+        return;
+    }
+    let h = ((ph * 0.5).clamp(240.0, 540.0) as u32) & !1;
+    let wd = ((h as f32 * pw / ph) as u32) & !1;
+    if (wd, h) == *last {
+        return;
+    }
+    *last = (wd, h);
+    if let Some(img) = images.get_mut(&target.0) {
+        img.resize(Extent3d { width: wd, height: h, depth_or_array_layers: 1 });
+        info!("render size set to {wd}x{h}");
+    }
+}
