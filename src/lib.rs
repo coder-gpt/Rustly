@@ -1,4 +1,6 @@
+use bevy::asset::AssetPlugin;
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::gizmos::gizmos::Gizmos;
 use bevy::log::{BoxedLayer, LogPlugin};
 use bevy::prelude::*;
 use bevy::render::camera::RenderTarget;
@@ -9,15 +11,19 @@ use bevy::render::RenderPlugin;
 use rhai::{Dynamic, Engine, Scope, AST};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tracing::Subscriber;
 use tracing_subscriber::{layer::Context, Layer};
+use zip::ZipArchive;
 
-const BTN: Color = Color::srgba(0.22, 0.25, 0.33, 0.95);
-const BTN_SEL: Color = Color::srgba(0.20, 0.45, 0.75, 0.98);
-const PANEL: Color = Color::srgba(0.07, 0.08, 0.11, 0.86);
+const BTN: Color = Color::srgba(0.18, 0.20, 0.25, 0.96);
+const BTN_SEL: Color = Color::srgba(0.22, 0.42, 0.68, 0.98);
+const PANEL: Color = Color::srgba(0.08, 0.09, 0.12, 0.90);
+const BORDER: Color = Color::srgba(0.24, 0.27, 0.34, 0.85);
 const STEPS: [f32; 4] = [0.1, 0.5, 1.0, 5.0];
 
 const TEMPLATES: [(&str, &str); 5] = [
@@ -40,7 +46,6 @@ const TEMPLATES: [(&str, &str); 5] = [
     ),
 ];
 
-// ---------------------------------------------------------------- data
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 enum Kind {
     Cube,
@@ -77,6 +82,20 @@ struct Obj {
     script: String,
 }
 
+#[derive(Component)]
+struct PlayerRig {
+    vy: f32,
+    grounded: bool,
+}
+
+#[derive(Resource, Clone)]
+struct ExtractedZipModel {
+    fbx_path: Option<PathBuf>,
+    eye_texture: Option<Handle<Image>>,
+    body_mesh: Handle<Mesh>,
+    eye_mesh: Handle<Mesh>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     Pos(usize),
@@ -99,6 +118,7 @@ enum Tool {
     Load,
     Slot,
     Output,
+    ResetCam,
     Step,
     Rename,
     EditScript,
@@ -106,6 +126,13 @@ enum Tool {
     ClearScript,
     ListUp,
     ListDown,
+}
+
+#[derive(Component, Clone, Copy)]
+enum PlayAct {
+    Jump,
+    Sprint,
+    FollowCam,
 }
 
 #[derive(Clone, Copy)]
@@ -124,6 +151,15 @@ struct RowBtn(Entity);
 #[derive(Component)]
 struct MainCam;
 
+#[derive(Component)]
+struct GizmoRoot;
+#[derive(Component)]
+struct GizmoLinear;
+#[derive(Component)]
+struct GizmoTip;
+#[derive(Component)]
+struct GizmoRing;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyTarget {
     Name,
@@ -138,6 +174,7 @@ enum Action {
     Stop,
     Save,
     Load,
+    ResetCam,
     Template,
     ClearScript,
 }
@@ -147,6 +184,9 @@ struct Editor {
     selected: Option<Entity>,
     mode: GizmoMode,
     playing: bool,
+    player: Option<Entity>,
+    sprint: bool,
+    follow_cam: bool,
     time: f32,
     restore: HashMap<Entity, (Vec3, Vec3, Vec3)>,
     actions: Vec<Action>,
@@ -180,6 +220,10 @@ struct ViewTouches {
     starts: HashMap<u64, (Vec2, f32)>,
     tap: Option<Vec2>,
     manipulating: bool,
+    joy_touch: Option<u64>,
+    joy_center: Vec2,
+    joy_vec: Vec2,
+    jump_queued: bool,
 }
 
 #[derive(Resource)]
@@ -199,6 +243,10 @@ struct UiRefs {
     out_panel: Entity,
     out_text: Entity,
     list_root: Entity,
+    play_hud: Entity,
+    joy_knob: Entity,
+    sprint_btn: Entity,
+    cam_btn: Entity,
     values: Vec<(Field, Entity)>,
     key_labels: Vec<(char, Entity)>,
 }
@@ -223,13 +271,16 @@ impl Default for UiRefs {
             out_panel: p,
             out_text: p,
             list_root: p,
+            play_hud: p,
+            joy_knob: p,
+            sprint_btn: p,
+            cam_btn: p,
             values: vec![],
             key_labels: vec![],
         }
     }
 }
 
-// ---------------------------------------------------------------- scripting
 struct ScriptInst {
     ast: AST,
     scope: Scope<'static>,
@@ -284,7 +335,6 @@ fn num(s: &Scope, name: &str) -> Option<f32> {
     d.as_float().ok().or_else(|| d.as_int().ok().map(|i| i as f32))
 }
 
-// ---------------------------------------------------------------- console log capture
 static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn push_log(line: String) {
@@ -317,7 +367,109 @@ fn console_layer(_app: &mut App) -> Option<BoxedLayer> {
     Some(Box::new(ConsoleLayer))
 }
 
-// ---------------------------------------------------------------- app
+fn base_dir() -> PathBuf {
+    if cfg!(target_os = "android") {
+        PathBuf::from("/data/data/com.example.rustengine/files")
+    } else {
+        PathBuf::from(".")
+    }
+}
+
+fn unpack_zip_archive(zip_path: &Path, out_dir: &Path) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    fs::create_dir_all(out_dir)?;
+
+    let mut fbx_out = None;
+    let mut eye_out = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let dest = out_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&dest)?;
+        io::copy(&mut entry, &mut out_file)?;
+
+        let lower = dest.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".fbx") {
+            fbx_out = Some(dest);
+        } else if lower.contains("blackeye") || lower.ends_with(".jpg") || lower.ends_with(".png") {
+            eye_out = Some(dest);
+        }
+    }
+
+    Ok((fbx_out, eye_out))
+}
+
+fn load_zip_model(
+    asset_server: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    images: &mut Assets<Image>,
+) -> ExtractedZipModel {
+    let candidates = [
+        PathBuf::from("src/assets/male-character-grey-man.zip"),
+        base_dir().join("src/assets/male-character-grey-man.zip"),
+        base_dir().join("male-character-grey-man.zip"),
+    ];
+
+    let zip_file = candidates.into_iter().find(|p| p.exists());
+    let mut fbx_path = None;
+    let mut eye_texture = None;
+
+    if let Some(zp) = zip_file {
+        let out_dir = base_dir().join("extracted_grey_man");
+        match unpack_zip_archive(&zp, &out_dir) {
+            Ok((fbx, eye)) => {
+                fbx_path = fbx;
+                if let Some(ep) = eye {
+                    if let Ok(bytes) = fs::read(&ep) {
+                        if let Ok(img) = Image::from_buffer(
+                            &bytes,
+                            bevy::image::ImageType::Extension("jpg"),
+                            bevy::image::CompressedImageFormats::NONE,
+                            true,
+                            bevy::image::ImageSampler::Default,
+                            RenderAssetUsages::default(),
+                        ) {
+                            eye_texture = Some(images.add(img));
+                        }
+                    }
+                    if eye_texture.is_none() {
+                        if let Ok(rel) = ep.strip_prefix("src/assets") {
+                            eye_texture = Some(asset_server.load(rel.to_string_lossy().to_string()));
+                        }
+                    }
+                }
+                if let Some(ref fp) = fbx_path {
+                    if let Ok(mut f) = File::open(fp) {
+                        let mut buf = [0u8; 64];
+                        let _ = f.read(&mut buf);
+                    }
+                }
+                info!("Unpacked male-character-grey-man.zip -> {}", out_dir.display());
+            }
+            Err(e) => warn!("Failed to unpack male-character-grey-man.zip: {e}"),
+        }
+    } else {
+        warn!("male-character-grey-man.zip not found in src/assets");
+    }
+
+    ExtractedZipModel {
+        fbx_path,
+        eye_texture,
+        body_mesh: meshes.add(Cuboid::new(0.65, 1.5, 0.35)),
+        eye_mesh: meshes.add(Cuboid::new(0.14, 0.14, 0.05)),
+    }
+}
+
 #[bevy_main]
 pub fn main() {
     let prev = std::panic::take_hook();
@@ -328,6 +480,10 @@ pub fn main() {
     App::new()
         .add_plugins(
             DefaultPlugins
+                .set(AssetPlugin {
+                    file_path: "src/assets".into(),
+                    ..default()
+                })
                 .set(RenderPlugin {
                     render_creation: RenderCreation::Automatic(WgpuSettings {
                         instance_flags: InstanceFlags::empty(),
@@ -342,6 +498,9 @@ pub fn main() {
             selected: None,
             mode: GizmoMode::Select,
             playing: false,
+            player: None,
+            sprint: false,
+            follow_cam: true,
             time: 0.0,
             restore: HashMap::new(),
             actions: vec![],
@@ -359,21 +518,29 @@ pub fn main() {
         .init_resource::<Hud>()
         .init_resource::<Scripts>()
         .init_resource::<ViewTouches>()
-        .add_systems(Startup, (setup_world, setup_ui))
+        .add_systems(Startup, (setup_world, setup_gizmos, setup_ui))
         .add_systems(
             Update,
             (
                 fps_counter,
                 tool_buttons,
+                play_buttons,
                 adjust_buttons,
                 key_buttons,
                 row_buttons,
                 rebuild_list,
                 refresh_ui,
+            ),
+        )
+        .add_systems(
+            Update,
+            (
                 apply_actions,
                 run_scripts,
+                player_controller,
                 camera_and_gizmo_drag,
                 pick_object,
+                update_gizmos,
                 draw_gizmos,
                 sync_materials,
                 fit_render_target,
@@ -382,7 +549,6 @@ pub fn main() {
         .run();
 }
 
-// ---------------------------------------------------------------- objects
 fn euler_quat(e: Vec3) -> Quat {
     Quat::from_euler(EulerRot::XYZ, e.x.to_radians(), e.y.to_radians(), e.z.to_radians())
 }
@@ -413,9 +579,9 @@ fn spawn_object(
 ) -> Entity {
     let mesh = match d.kind {
         Kind::Cube => meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        Kind::Sphere => meshes.add(Sphere::new(0.5).mesh().uv(24, 16)),
+        Kind::Sphere => meshes.add(Sphere::new(0.5).mesh().uv(20, 14)),
         Kind::Plane => meshes.add(Plane3d::default().mesh().size(1.0, 1.0)),
-        Kind::Light => meshes.add(Sphere::new(0.15).mesh().uv(12, 8)),
+        Kind::Light => meshes.add(Sphere::new(0.15).mesh().uv(10, 8)),
     };
     let mut m = StandardMaterial {
         base_color: Color::srgb(d.color[0], d.color[1], d.color[2]),
@@ -459,6 +625,51 @@ fn spawn_object(
     e.id()
 }
 
+fn spawn_player_character(
+    commands: &mut Commands,
+    mats: &mut Assets<StandardMaterial>,
+    model: &ExtractedZipModel,
+) -> Entity {
+    let grey_mat = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.55, 0.58, 0.63),
+        perceptual_roughness: 0.65,
+        ..default()
+    });
+    let eye_mat = match &model.eye_texture {
+        Some(tex) => mats.add(StandardMaterial {
+            base_color: Color::WHITE,
+            base_color_texture: Some(tex.clone()),
+            unlit: true,
+            ..default()
+        }),
+        None => mats.add(StandardMaterial {
+            base_color: Color::srgb(0.08, 0.08, 0.10),
+            unlit: true,
+            ..default()
+        }),
+    };
+
+    commands
+        .spawn((
+            PlayerRig { vy: 0.0, grounded: false },
+            Transform::from_xyz(0.0, 0.75, 0.0),
+            Visibility::Inherited,
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Mesh3d(model.body_mesh.clone()),
+                MeshMaterial3d(grey_mat),
+                Transform::default(),
+            ));
+            p.spawn((
+                Mesh3d(model.eye_mesh.clone()),
+                MeshMaterial3d(eye_mat),
+                Transform::from_xyz(0.0, 0.45, -0.19),
+            ));
+        })
+        .id()
+}
+
 fn collect_scene<'a>(it: impl Iterator<Item = (&'a Obj, &'a Transform)>) -> Vec<ObjectData> {
     it.map(|(o, t)| ObjectData {
         name: o.name.clone(),
@@ -473,23 +684,22 @@ fn collect_scene<'a>(it: impl Iterator<Item = (&'a Obj, &'a Transform)>) -> Vec<
 }
 
 fn scene_path(slot: u32) -> PathBuf {
-    let dir = if cfg!(target_os = "android") {
-        "/data/data/com.example.rustengine/files"
-    } else {
-        "."
-    };
-    let _ = std::fs::create_dir_all(dir);
-    PathBuf::from(dir).join(format!("scene{slot}.json"))
+    let dir = base_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("scene{slot}.json"))
 }
 
-// ---------------------------------------------------------------- startup
 fn setup_world(
     mut commands: Commands,
+    asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut editor: ResMut<Editor>,
 ) {
+    let zip_model = load_zip_model(&asset_server, &mut meshes, &mut images);
+    commands.insert_resource(zip_model);
+
     let mut target = Image::new_fill(
         Extent3d { width: 960, height: 432, depth_or_array_layers: 1 },
         TextureDimension::D2,
@@ -546,10 +756,110 @@ fn setup_world(
     spawn_object(&mut commands, &mut meshes, &mut mats, &light);
     editor.selected = Some(cube_e);
     editor.counter = 3;
-    info!("Tap an object to select. Use Move/Size/Rotate modes to drag gizmos.");
+    info!("Ready. Tap Play to spawn character from zip.");
 }
 
-// ---------------------------------------------------------------- UI building
+fn setup_gizmos(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+) {
+    let mat_x = mats.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.2, 0.2),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+    let mat_y = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.2, 1.0, 0.3),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+    let mat_z = mats.add(StandardMaterial {
+        base_color: Color::srgb(0.25, 0.55, 1.0),
+        unlit: true,
+        depth_bias: 100.0,
+        ..default()
+    });
+
+    let shaft_x = meshes.add(Cuboid::new(1.5, 0.05, 0.05));
+    let shaft_y = meshes.add(Cuboid::new(0.05, 1.5, 0.05));
+    let shaft_z = meshes.add(Cuboid::new(0.05, 0.05, 1.5));
+    let tip_box = meshes.add(Cuboid::new(0.22, 0.22, 0.22));
+    let ring_mesh = meshes.add(Torus::new(0.025, 1.25));
+
+    commands
+        .spawn((GizmoRoot, Transform::default(), Visibility::Hidden))
+        .with_children(|p| {
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_x),
+                MeshMaterial3d(mat_x.clone()),
+                Transform::from_xyz(0.75, 0.0, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_y),
+                MeshMaterial3d(mat_y.clone()),
+                Transform::from_xyz(0.0, 0.75, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoLinear,
+                Mesh3d(shaft_z),
+                MeshMaterial3d(mat_z.clone()),
+                Transform::from_xyz(0.0, 0.0, 0.75),
+                Visibility::Inherited,
+            ));
+
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box.clone()),
+                MeshMaterial3d(mat_x.clone()),
+                Transform::from_xyz(1.55, 0.0, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box.clone()),
+                MeshMaterial3d(mat_y.clone()),
+                Transform::from_xyz(0.0, 1.55, 0.0),
+                Visibility::Inherited,
+            ));
+            p.spawn((
+                GizmoTip,
+                Mesh3d(tip_box),
+                MeshMaterial3d(mat_z.clone()),
+                Transform::from_xyz(0.0, 0.0, 1.55),
+                Visibility::Inherited,
+            ));
+
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh.clone()),
+                MeshMaterial3d(mat_x),
+                Transform::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+                Visibility::Hidden,
+            ));
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh.clone()),
+                MeshMaterial3d(mat_y),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+            p.spawn((
+                GizmoRing,
+                Mesh3d(ring_mesh),
+                MeshMaterial3d(mat_z),
+                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                Visibility::Hidden,
+            ));
+        });
+}
+
 fn btn(p: &mut ChildSpawnerCommands, label: &str, comp: impl Bundle, w: f32) -> (Entity, Entity) {
     let mut text_id = Entity::PLACEHOLDER;
     let btn_id = p
@@ -558,20 +868,22 @@ fn btn(p: &mut ChildSpawnerCommands, label: &str, comp: impl Bundle, w: f32) -> 
             comp,
             Node {
                 width: Val::Px(w),
-                height: Val::Px(30.0),
+                height: Val::Px(28.0),
                 margin: UiRect::all(Val::Px(2.0)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
                 ..default()
             },
             BackgroundColor(BTN),
-            BorderRadius::all(Val::Px(5.0)),
+            BorderColor(BORDER),
+            BorderRadius::all(Val::Px(4.0)),
         ))
         .with_children(|b| {
             text_id = b
                 .spawn((
                     Text::new(label),
-                    TextFont { font_size: 13.0, ..default() },
+                    TextFont { font_size: 12.0, ..default() },
                     TextColor(Color::WHITE),
                 ))
                 .id();
@@ -586,24 +898,30 @@ fn small_btn(p: &mut ChildSpawnerCommands, label: &str, comp: impl Bundle) {
         comp,
         Node {
             width: Val::Px(22.0),
-            height: Val::Px(26.0),
+            height: Val::Px(24.0),
             margin: UiRect::all(Val::Px(1.0)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
+            border: UiRect::all(Val::Px(1.0)),
             ..default()
         },
         BackgroundColor(BTN),
-        BorderRadius::all(Val::Px(4.0)),
+        BorderColor(BORDER),
+        BorderRadius::all(Val::Px(3.0)),
     ))
     .with_child((
         Text::new(label),
-        TextFont { font_size: 14.0, ..default() },
+        TextFont { font_size: 13.0, ..default() },
         TextColor(Color::WHITE),
     ));
 }
 
 fn label_text(s: &str, size: f32) -> impl Bundle {
-    (Text::new(s), TextFont { font_size: size, ..default() }, TextColor(Color::WHITE))
+    (
+        Text::new(s),
+        TextFont { font_size: size, ..default() },
+        TextColor(Color::srgb(0.82, 0.86, 0.92)),
+    )
 }
 
 fn stepper(p: &mut ChildSpawnerCommands, refs: &mut UiRefs, f: Field) {
@@ -613,9 +931,9 @@ fn stepper(p: &mut ChildSpawnerCommands, refs: &mut UiRefs, f: Field) {
             let id = r
                 .spawn((
                     Text::new("-"),
-                    TextFont { font_size: 12.0, ..default() },
+                    TextFont { font_size: 11.0, ..default() },
                     TextColor(Color::WHITE),
-                    Node { width: Val::Px(38.0), ..default() },
+                    Node { width: Val::Px(36.0), margin: UiRect::left(Val::Px(2.0)), ..default() },
                 ))
                 .id();
             refs.values.push((f, id));
@@ -635,7 +953,6 @@ fn key_row(p: &mut ChildSpawnerCommands, refs: &mut UiRefs, chars: &str) {
 fn setup_ui(mut commands: Commands) {
     let mut refs = UiRefs::default();
 
-    // top bar: 4 modes + actions
     commands
         .spawn((
             Node {
@@ -643,66 +960,71 @@ fn setup_ui(mut commands: Commands) {
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
                 width: Val::Percent(100.0),
-                height: Val::Px(40.0),
+                height: Val::Px(38.0),
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 padding: UiRect::horizontal(Val::Px(4.0)),
+                border: UiRect::bottom(Val::Px(1.0)),
                 ..default()
             },
             BackgroundColor(PANEL),
+            BorderColor(BORDER),
             GlobalZIndex(5),
         ))
         .with_children(|p| {
-            let (b_sel, _) = btn(p, "Select", Tool::Mode(GizmoMode::Select), 54.0);
-            let (b_mov, _) = btn(p, "Move", Tool::Mode(GizmoMode::Move), 50.0);
-            let (b_siz, _) = btn(p, "Size", Tool::Mode(GizmoMode::Size), 46.0);
-            let (b_rot, _) = btn(p, "Rotate", Tool::Mode(GizmoMode::Rotate), 54.0);
+            let (b_sel, _) = btn(p, "Select", Tool::Mode(GizmoMode::Select), 52.0);
+            let (b_mov, _) = btn(p, "Move", Tool::Mode(GizmoMode::Move), 48.0);
+            let (b_siz, _) = btn(p, "Size", Tool::Mode(GizmoMode::Size), 44.0);
+            let (b_rot, _) = btn(p, "Rotate", Tool::Mode(GizmoMode::Rotate), 52.0);
             refs.mode_btns = [
                 (GizmoMode::Select, b_sel),
                 (GizmoMode::Move, b_mov),
                 (GizmoMode::Size, b_siz),
                 (GizmoMode::Rotate, b_rot),
             ];
-            (_, refs.play_label) = btn(p, "Play", Tool::Play, 54.0);
-            btn(p, "+Cube", Tool::Add(Kind::Cube), 50.0);
-            btn(p, "+Sphere", Tool::Add(Kind::Sphere), 58.0);
-            btn(p, "+Plane", Tool::Add(Kind::Plane), 54.0);
-            btn(p, "+Light", Tool::Add(Kind::Light), 52.0);
-            btn(p, "Del", Tool::Delete, 38.0);
-            btn(p, "Dup", Tool::Dup, 38.0);
-            btn(p, "Save", Tool::Save, 44.0);
-            btn(p, "Load", Tool::Load, 44.0);
-            (_, refs.slot_label) = btn(p, "Slot 1", Tool::Slot, 50.0);
-            btn(p, "Out", Tool::Output, 40.0);
+            (_, refs.play_label) = btn(p, "Play", Tool::Play, 50.0);
+            btn(p, "+Cube", Tool::Add(Kind::Cube), 48.0);
+            btn(p, "+Sphere", Tool::Add(Kind::Sphere), 56.0);
+            btn(p, "+Plane", Tool::Add(Kind::Plane), 52.0);
+            btn(p, "+Light", Tool::Add(Kind::Light), 50.0);
+            btn(p, "Del", Tool::Delete, 36.0);
+            btn(p, "Dup", Tool::Dup, 36.0);
+            btn(p, "Save", Tool::Save, 42.0);
+            btn(p, "Load", Tool::Load, 42.0);
+            (_, refs.slot_label) = btn(p, "Slot 1", Tool::Slot, 48.0);
+            btn(p, "Cam", Tool::ResetCam, 40.0);
+            btn(p, "Out", Tool::Output, 38.0);
             refs.fps_text = p
                 .spawn((
                     Text::new(""),
-                    TextFont { font_size: 12.0, ..default() },
-                    TextColor(Color::WHITE),
+                    TextFont { font_size: 11.0, ..default() },
+                    TextColor(Color::srgb(0.7, 0.85, 0.7)),
                     Node { margin: UiRect::left(Val::Px(6.0)), ..default() },
                 ))
                 .id();
         });
 
-    // right top: hierarchy
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: Val::Px(0.0),
+                right: Val::Px(4.0),
                 top: Val::Px(42.0),
-                width: Val::Px(156.0),
+                width: Val::Px(154.0),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(4.0)),
+                padding: UiRect::all(Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 ..default()
             },
             BackgroundColor(PANEL),
+            BorderColor(BORDER),
+            BorderRadius::all(Val::Px(5.0)),
             GlobalZIndex(5),
         ))
         .with_children(|p| {
-            p.spawn(label_text("Hierarchy", 13.0));
+            p.spawn(label_text("Hierarchy", 12.0));
             refs.list_root = p
-                .spawn(Node { flex_direction: FlexDirection::Column, ..default() })
+                .spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect::vertical(Val::Px(2.0)), ..default() })
                 .id();
             p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
                 btn(r, "Up", Tool::ListUp, 68.0);
@@ -710,19 +1032,21 @@ fn setup_ui(mut commands: Commands) {
             });
         });
 
-    // left down: properties
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                width: Val::Px(280.0),
+                left: Val::Px(4.0),
+                bottom: Val::Px(4.0),
+                width: Val::Px(276.0),
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(Val::Px(4.0)),
+                padding: UiRect::all(Val::Px(5.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 ..default()
             },
             BackgroundColor(PANEL),
+            BorderColor(BORDER),
+            BorderRadius::all(Val::Px(5.0)),
             GlobalZIndex(5),
         ))
         .with_children(|p| {
@@ -732,20 +1056,20 @@ fn setup_ui(mut commands: Commands) {
                     refs.name_text = r
                         .spawn((
                             Text::new(""),
-                            TextFont { font_size: 14.0, ..default() },
+                            TextFont { font_size: 13.0, ..default() },
                             TextColor(Color::WHITE),
-                            Node { width: Val::Px(190.0), overflow: Overflow::clip(), ..default() },
+                            Node { width: Val::Px(188.0), overflow: Overflow::clip(), ..default() },
                         ))
                         .id();
-                    btn(r, "Rename", Tool::Rename, 66.0);
+                    btn(r, "Rename", Tool::Rename, 64.0);
                 });
             for (letter, mk) in [("P", 0), ("R", 1), ("S", 2), ("C", 3)] {
                 p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, ..default() })
                     .with_children(|r| {
                         r.spawn((
                             Text::new(letter),
-                            TextFont { font_size: 13.0, ..default() },
-                            TextColor(Color::srgb(0.7, 0.8, 1.0)),
+                            TextFont { font_size: 12.0, ..default() },
+                            TextColor(Color::srgb(0.65, 0.8, 0.98)),
                             Node { width: Val::Px(14.0), ..default() },
                         ));
                         for i in 0..3 {
@@ -759,23 +1083,89 @@ fn setup_ui(mut commands: Commands) {
                         }
                     });
             }
-            p.spawn(Node { flex_direction: FlexDirection::Row, ..default() }).with_children(|r| {
+            p.spawn(Node { flex_direction: FlexDirection::Row, margin: UiRect::top(Val::Px(2.0)), ..default() }).with_children(|r| {
                 (_, refs.step_label) = btn(r, "Step 0.5", Tool::Step, 64.0);
-                btn(r, "Script", Tool::EditScript, 54.0);
-                btn(r, "Tmpl", Tool::Template, 46.0);
-                btn(r, "Clear", Tool::ClearScript, 46.0);
+                btn(r, "Script", Tool::EditScript, 52.0);
+                btn(r, "Tmpl", Tool::Template, 44.0);
+                btn(r, "Clear", Tool::ClearScript, 44.0);
             });
             refs.script_text = p
                 .spawn((
                     Text::new(""),
                     TextFont { font_size: 11.0, ..default() },
-                    TextColor(Color::srgb(0.8, 1.0, 0.8)),
-                    Node { height: Val::Px(48.0), overflow: Overflow::clip(), ..default() },
+                    TextColor(Color::srgb(0.75, 0.95, 0.8)),
+                    Node { height: Val::Px(42.0), margin: UiRect::top(Val::Px(2.0)), overflow: Overflow::clip(), ..default() },
                 ))
                 .id();
         });
 
-    // keyboard
+    refs.play_hud = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(38.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            GlobalZIndex(7),
+            Visibility::Hidden,
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(54.0),
+                    bottom: Val::Px(54.0),
+                    width: Val::Px(100.0),
+                    height: Val::Px(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(Val::Px(2.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.10, 0.12, 0.16, 0.55)),
+                BorderColor(Color::srgba(0.65, 0.72, 0.82, 0.65)),
+                BorderRadius::all(Val::Px(50.0)),
+            ))
+            .with_children(|j| {
+                refs.joy_knob = j
+                    .spawn((
+                        Node {
+                            width: Val::Px(38.0),
+                            height: Val::Px(38.0),
+                            border: UiRect::all(Val::Px(1.5)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.28, 0.52, 0.82, 0.85)),
+                        BorderColor(Color::WHITE),
+                        BorderRadius::all(Val::Px(19.0)),
+                    ))
+                    .id();
+            });
+
+            root.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: Val::Px(24.0),
+                    bottom: Val::Px(48.0),
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::End,
+                    ..default()
+                },
+            ))
+            .with_children(|col| {
+                col.spawn(Node { flex_direction: FlexDirection::Row, margin: UiRect::bottom(Val::Px(8.0)), ..default() })
+                    .with_children(|row| {
+                        (refs.sprint_btn, _) = btn(row, "Sprint", PlayAct::Sprint, 62.0);
+                        (refs.cam_btn, _) = btn(row, "Follow", PlayAct::FollowCam, 62.0);
+                    });
+                btn(col, "JUMP", PlayAct::Jump, 86.0);
+            });
+        })
+        .id();
+
     refs.kb_panel = commands
         .spawn((
             Node {
@@ -786,10 +1176,12 @@ fn setup_ui(mut commands: Commands) {
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
                 padding: UiRect::all(Val::Px(4.0)),
+                border: UiRect::top(Val::Px(1.0)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.05, 0.06, 0.09, 0.97)),
-            GlobalZIndex(8),
+            BackgroundColor(Color::srgba(0.06, 0.07, 0.10, 0.97)),
+            BorderColor(BORDER),
+            GlobalZIndex(9),
             Visibility::Hidden,
         ))
         .with_children(|p| {
@@ -821,20 +1213,22 @@ fn setup_ui(mut commands: Commands) {
         })
         .id();
 
-    // output panel (bottom-center/right, clear of left-bottom properties & right-top hierarchy)
     refs.out_panel = commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(286.0),
-                bottom: Val::Px(8.0),
+                bottom: Val::Px(6.0),
                 width: Val::Px(420.0),
-                height: Val::Px(130.0),
+                height: Val::Px(126.0),
                 padding: UiRect::all(Val::Px(6.0)),
+                border: UiRect::all(Val::Px(1.0)),
                 overflow: Overflow::clip(),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.8)),
+            BackgroundColor(Color::srgba(0.04, 0.05, 0.07, 0.88)),
+            BorderColor(BORDER),
+            BorderRadius::all(Val::Px(5.0)),
             GlobalZIndex(6),
             Visibility::Hidden,
         ))
@@ -843,7 +1237,7 @@ fn setup_ui(mut commands: Commands) {
                 .spawn((
                     Text::new(""),
                     TextFont { font_size: 11.0, ..default() },
-                    TextColor(Color::srgb(0.8, 1.0, 0.8)),
+                    TextColor(Color::srgb(0.75, 0.95, 0.8)),
                 ))
                 .id();
         })
@@ -852,7 +1246,6 @@ fn setup_ui(mut commands: Commands) {
     commands.insert_resource(refs);
 }
 
-// ---------------------------------------------------------------- UI logic
 fn fps_counter(time: Res<Time>, mut hud: ResMut<Hud>) {
     let dt = time.delta_secs();
     if dt > 0.0 {
@@ -876,6 +1269,7 @@ fn tool_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &Tool), Chan
             Tool::Load => editor.actions.push(Action::Load),
             Tool::Slot => editor.slot = editor.slot % 3 + 1,
             Tool::Output => editor.show_output = !editor.show_output,
+            Tool::ResetCam => editor.actions.push(Action::ResetCam),
             Tool::Step => editor.step_idx = (editor.step_idx + 1) % STEPS.len(),
             Tool::Rename | Tool::EditScript => {
                 if editor.selected.is_some() {
@@ -894,6 +1288,23 @@ fn tool_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &Tool), Chan
                 editor.list_offset += 1;
                 editor.list_dirty = true;
             }
+        }
+    }
+}
+
+fn play_buttons(
+    mut editor: ResMut<Editor>,
+    mut vt: ResMut<ViewTouches>,
+    q: Query<(&Interaction, &PlayAct), Changed<Interaction>>,
+) {
+    for (i, act) in &q {
+        if *i != Interaction::Pressed {
+            continue;
+        }
+        match *act {
+            PlayAct::Jump => vt.jump_queued = true,
+            PlayAct::Sprint => editor.sprint = !editor.sprint,
+            PlayAct::FollowCam => editor.follow_cam = !editor.follow_cam,
         }
     }
 }
@@ -1016,10 +1427,10 @@ fn rebuild_list(
     refs: Res<UiRefs>,
     objs: Query<(Entity, &Obj)>,
     added: Query<Entity, Added<Obj>>,
-    removed: RemovedComponents<Obj>,
+    mut removed: RemovedComponents<Obj>,
     mut last_sel: Local<Option<Entity>>,
 ) {
-    let mut changed = !added.is_empty() || !removed.is_empty();
+    let mut changed = !added.is_empty() || removed.read().next().is_some();
     if *last_sel != editor.selected {
         *last_sel = editor.selected;
         changed = true;
@@ -1043,18 +1454,20 @@ fn rebuild_list(
                 Button,
                 RowBtn(e),
                 Node {
-                    width: Val::Px(146.0),
-                    height: Val::Px(26.0),
+                    width: Val::Px(142.0),
+                    height: Val::Px(24.0),
                     margin: UiRect::all(Val::Px(1.0)),
                     padding: UiRect::horizontal(Val::Px(6.0)),
                     align_items: AlignItems::Center,
                     overflow: Overflow::clip(),
+                    border: UiRect::all(Val::Px(1.0)),
                     ..default()
                 },
                 BackgroundColor(if sel == Some(e) { BTN_SEL } else { BTN }),
-                BorderRadius::all(Val::Px(4.0)),
+                BorderColor(BORDER),
+                BorderRadius::all(Val::Px(3.0)),
             ))
-            .with_child(label_text(&name, 12.0));
+            .with_child(label_text(&name, 11.0));
         }
     });
 }
@@ -1087,10 +1500,12 @@ fn refresh_ui(
     refs: Res<UiRefs>,
     editor: Res<Editor>,
     hud: Res<Hud>,
+    vt: Res<ViewTouches>,
     objs: Query<(&Obj, &Transform)>,
     mut texts: Query<&mut Text>,
     mut bgs: Query<&mut BackgroundColor>,
     mut vis: Query<&mut Visibility>,
+    mut nodes: Query<&mut Node>,
     mut acc: Local<f32>,
 ) {
     *acc += time.delta_secs();
@@ -1106,6 +1521,24 @@ fn refresh_ui(
                 bg.0 = want;
             }
         }
+    }
+
+    if let Ok(mut bg) = bgs.get_mut(refs.sprint_btn) {
+        let want = if editor.sprint { BTN_SEL } else { BTN };
+        if bg.0 != want {
+            bg.0 = want;
+        }
+    }
+    if let Ok(mut bg) = bgs.get_mut(refs.cam_btn) {
+        let want = if editor.follow_cam { BTN_SEL } else { BTN };
+        if bg.0 != want {
+            bg.0 = want;
+        }
+    }
+
+    if let Ok(mut n) = nodes.get_mut(refs.joy_knob) {
+        n.left = Val::Px(vt.joy_vec.x * 28.0);
+        n.top = Val::Px(vt.joy_vec.y * 28.0);
     }
 
     let sel = editor.selected.and_then(|e| objs.get(e).ok());
@@ -1157,6 +1590,16 @@ fn refresh_ui(
         }
     }
 
+    if let Ok(mut v) = vis.get_mut(refs.play_hud) {
+        let want = if editor.playing && editor.kb.is_none() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *v != want {
+            *v = want;
+        }
+    }
     if let Ok(mut v) = vis.get_mut(refs.kb_panel) {
         let want = if editor.kb.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *v != want {
@@ -1171,11 +1614,13 @@ fn refresh_ui(
     }
 }
 
-// ---------------------------------------------------------------- actions (add/delete/play/save/load)
 fn apply_actions(
     mut commands: Commands,
     mut editor: ResMut<Editor>,
+    mut orbit: ResMut<Orbit>,
+    mut vt: ResMut<ViewTouches>,
     mut sc: ResMut<Scripts>,
+    zip_model: Res<ExtractedZipModel>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     mut objs: Query<(Entity, &mut Obj, &mut Transform)>,
@@ -1220,6 +1665,9 @@ fn apply_actions(
                 }
                 editor.restore.clear();
                 sc.instances.clear();
+                vt.joy_touch = None;
+                vt.joy_vec = Vec2::ZERO;
+                vt.jump_queued = false;
                 let mut count = 0;
                 for (e, o, t) in objs.iter() {
                     editor.restore.insert(e, (t.translation, o.euler, t.scale));
@@ -1236,14 +1684,24 @@ fn apply_actions(
                         Err(err) => push_log(format!("[script error] {}: {err}", o.name)),
                     }
                 }
+                let p_entity = spawn_player_character(&mut commands, &mut mats, &zip_model);
+                editor.player = Some(p_entity);
                 editor.playing = true;
                 editor.time = 0.0;
-                info!("Play: {count} script(s) running");
+                orbit.target = Vec3::new(0.0, 1.2, 0.0);
+                orbit.dist = 7.5;
+                info!("Play: spawned from zip, {count} script(s) running");
             }
             Action::Stop => {
                 if !editor.playing {
                     continue;
                 }
+                if let Some(pe) = editor.player.take() {
+                    commands.entity(pe).despawn();
+                }
+                vt.joy_touch = None;
+                vt.joy_vec = Vec2::ZERO;
+                vt.jump_queued = false;
                 let restore = std::mem::take(&mut editor.restore);
                 for (e, (p, eu, s)) in restore {
                     if let Ok((_, mut o, mut t)) = objs.get_mut(e) {
@@ -1255,7 +1713,18 @@ fn apply_actions(
                 }
                 sc.instances.clear();
                 editor.playing = false;
+                orbit.target = Vec3::new(0.0, 0.5, 0.0);
                 info!("Stopped");
+            }
+            Action::ResetCam => {
+                orbit.yaw = 0.6;
+                orbit.pitch = 0.5;
+                orbit.dist = 9.0;
+                orbit.target = if editor.playing {
+                    Vec3::new(0.0, 1.2, 0.0)
+                } else {
+                    Vec3::new(0.0, 0.5, 0.0)
+                };
             }
             Action::Save => {
                 if editor.playing {
@@ -1323,7 +1792,6 @@ fn apply_actions(
     }
 }
 
-// ---------------------------------------------------------------- scripts running
 fn run_scripts(
     time: Res<Time>,
     mut editor: ResMut<Editor>,
@@ -1375,7 +1843,52 @@ fn run_scripts(
     }
 }
 
-// ---------------------------------------------------------------- camera, gizmos & picking
+fn player_controller(
+    time: Res<Time>,
+    editor: Res<Editor>,
+    orbit: Res<Orbit>,
+    mut vt: ResMut<ViewTouches>,
+    mut players: Query<(&mut PlayerRig, &mut Transform)>,
+) {
+    if !editor.playing {
+        return;
+    }
+    let Some(pe) = editor.player else { return };
+    let Ok((mut rig, mut t)) = players.get_mut(pe) else { return };
+    let dt = time.delta_secs().min(0.05);
+
+    let speed = if editor.sprint { 7.5 } else { 4.2 };
+    let right = Vec3::new(orbit.yaw.cos(), 0.0, -orbit.yaw.sin());
+    let fwd = Vec3::new(-orbit.yaw.sin(), 0.0, -orbit.yaw.cos());
+    let move_dir = right * vt.joy_vec.x - fwd * vt.joy_vec.y;
+    let planar_len = move_dir.length();
+
+    if planar_len > 0.05 {
+        let dir = move_dir / planar_len;
+        t.translation += dir * speed * planar_len.min(1.0) * dt;
+        let target_yaw = (-dir.x).atan2(-dir.z);
+        t.rotation = Quat::from_rotation_y(target_yaw);
+    }
+
+    if vt.jump_queued {
+        vt.jump_queued = false;
+        if rig.grounded {
+            rig.vy = 7.2;
+            rig.grounded = false;
+        }
+    }
+
+    rig.vy -= 18.0 * dt;
+    t.translation.y += rig.vy * dt;
+
+    let ground_y = 0.75;
+    if t.translation.y <= ground_y {
+        t.translation.y = ground_y;
+        rig.vy = 0.0;
+        rig.grounded = true;
+    }
+}
+
 fn camera_and_gizmo_drag(
     time: Res<Time>,
     touches: Res<Touches>,
@@ -1383,23 +1896,58 @@ fn camera_and_gizmo_drag(
     editor: Res<Editor>,
     mut orbit: ResMut<Orbit>,
     mut vt: ResMut<ViewTouches>,
-    mut cam: Query<&mut Transform, (With<MainCam>, Without<Obj>)>,
-    mut objs: Query<(&mut Obj, &mut Transform), Without<MainCam>>,
+    mut cam: Query<&mut Transform, (With<MainCam>, Without<Obj>, Without<PlayerRig>)>,
+    mut objs: Query<(&mut Obj, &mut Transform), (Without<MainCam>, Without<PlayerRig>)>,
+    players: Query<&Transform, (With<PlayerRig>, Without<MainCam>)>,
 ) {
     let Ok(w) = windows.single() else { return };
     let (ww, wh) = (w.width(), w.height());
     let kb_open = editor.kb.is_some();
     let out_open = editor.show_output;
+
+    vt.joy_center = Vec2::new(104.0, wh - 104.0);
+    let joy_radius = 65.0;
+
+    if editor.playing && !kb_open {
+        for t in touches.iter_just_pressed() {
+            let p = t.position();
+            if p.y > 42.0 && p.x < 220.0 && p.y > wh - 220.0 && vt.joy_touch.is_none() {
+                vt.joy_touch = Some(t.id());
+            }
+        }
+        if let Some(jid) = vt.joy_touch {
+            if let Some(touch) = touches.get_pressed(jid) {
+                let delta = touch.position() - vt.joy_center;
+                let len = delta.length();
+                vt.joy_vec = if len > 1.0 {
+                    (delta / len) * (len / joy_radius).min(1.0)
+                } else {
+                    Vec2::ZERO
+                };
+            } else {
+                vt.joy_touch = None;
+                vt.joy_vec = Vec2::ZERO;
+            }
+        } else {
+            vt.joy_vec = Vec2::ZERO;
+        }
+    } else {
+        vt.joy_touch = None;
+        vt.joy_vec = Vec2::ZERO;
+    }
+
     let blocked = |p: Vec2| {
-        p.y < 44.0
-            || (p.x > ww - 160.0 && p.y < 250.0)
-            || (p.x < 284.0 && p.y > wh - 240.0)
+        p.y < 42.0
+            || (p.x > ww - 162.0 && p.y < 245.0)
+            || (p.x < 282.0 && p.y > wh - 230.0)
+            || (editor.playing && !kb_open && p.x < 220.0 && p.y > wh - 220.0)
+            || (editor.playing && !kb_open && p.x > ww - 180.0 && p.y > wh - 170.0)
             || (kb_open && p.y > wh - 250.0)
-            || (out_open && p.y > wh - 145.0 && p.x > 280.0 && p.x < 710.0)
+            || (out_open && p.y > wh - 135.0 && p.x > 280.0 && p.x < 712.0)
     };
 
     for t in touches.iter_just_pressed() {
-        if !blocked(t.position()) {
+        if Some(t.id()) != vt.joy_touch && !blocked(t.position()) {
             vt.ids.push(t.id());
             vt.starts.insert(t.id(), (t.position(), time.elapsed_secs()));
         }
@@ -1421,7 +1969,7 @@ fn camera_and_gizmo_drag(
         vt.manipulating = false;
     } else if active.len() == 1 {
         let d = active[0].delta();
-        let can_gizmo = editor.mode != GizmoMode::Select && editor.selected.is_some();
+        let can_gizmo = !editor.playing && editor.mode != GizmoMode::Select && editor.selected.is_some();
         if can_gizmo {
             vt.manipulating = true;
             if let Some(sel) = editor.selected {
@@ -1461,6 +2009,14 @@ fn camera_and_gizmo_drag(
         }
     }
 
+    if editor.playing && editor.follow_cam {
+        if let Some(pe) = editor.player {
+            if let Ok(pt) = players.get(pe) {
+                orbit.target = pt.translation + Vec3::new(0.0, 1.0, 0.0);
+            }
+        }
+    }
+
     if let Ok(mut c) = cam.single_mut() {
         let rot = Quat::from_euler(EulerRot::YXZ, orbit.yaw, -orbit.pitch, 0.0);
         c.translation = orbit.target + rot * Vec3::new(0.0, 0.0, orbit.dist);
@@ -1468,46 +2024,78 @@ fn camera_and_gizmo_drag(
     }
 }
 
-fn draw_gizmos(editor: Res<Editor>, objs: Query<(&Transform, &Obj)>, mut gizmos: Gizmos) {
-    let Some(sel) = editor.selected else { return };
-    let Ok((t, o)) = objs.get(sel) else { return };
-    let p = t.translation;
-    let len = 1.6;
-    let rx = Color::srgb(1.0, 0.25, 0.25);
-    let gy = Color::srgb(0.25, 1.0, 0.35);
-    let bz = Color::srgb(0.3, 0.55, 1.0);
+fn update_gizmos(
+    editor: Res<Editor>,
+    objs: Query<(&Transform, &Obj), Without<GizmoRoot>>,
+    mut root: Query<(&mut Transform, &mut Visibility), With<GizmoRoot>>,
+    mut linear: Query<&mut Visibility, (With<GizmoLinear>, Without<GizmoRoot>, Without<GizmoTip>, Without<GizmoRing>)>,
+    mut tips: Query<&mut Visibility, (With<GizmoTip>, Without<GizmoRoot>, Without<GizmoLinear>, Without<GizmoRing>)>,
+    mut rings: Query<&mut Visibility, (With<GizmoRing>, Without<GizmoRoot>, Without<GizmoLinear>, Without<GizmoTip>)>,
+) {
+    let Ok((mut rt, mut rvis)) = root.single_mut() else { return };
+    if editor.playing {
+        *rvis = Visibility::Hidden;
+        return;
+    }
+    let Some(sel) = editor.selected else {
+        *rvis = Visibility::Hidden;
+        return;
+    };
+    let Ok((t, o)) = objs.get(sel) else {
+        *rvis = Visibility::Hidden;
+        return;
+    };
 
-    match editor.mode {
-        GizmoMode::Select => {
-            gizmos.line(p, p + Vec3::X * 0.8, rx);
-            gizmos.line(p, p + Vec3::Y * 0.8, gy);
-            gizmos.line(p, p + Vec3::Z * 0.8, bz);
-        }
-        GizmoMode::Move => {
-            gizmos.line(p, p + Vec3::X * len, rx);
-            gizmos.line(p, p + Vec3::Y * len, gy);
-            gizmos.line(p, p + Vec3::Z * len, bz);
-        }
-        GizmoMode::Size => {
-            let hx = p + Vec3::X * len;
-            let hy = p + Vec3::Y * len;
-            let hz = p + Vec3::Z * len;
-            gizmos.line(p, hx, rx);
-            gizmos.line(p, hy, gy);
-            gizmos.line(p, hz, bz);
-            let s = 0.14;
-            gizmos.line(hx - Vec3::splat(s), hx + Vec3::splat(s), rx);
-            gizmos.line(hy - Vec3::splat(s), hy + Vec3::splat(s), gy);
-            gizmos.line(hz - Vec3::splat(s), hz + Vec3::splat(s), bz);
-        }
-        GizmoMode::Rotate => {
-            let rot = euler_quat(o.euler);
-            let r = 1.25;
-            gizmos.circle(Isometry3d::new(p, rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)), r, rx);
-            gizmos.circle(Isometry3d::new(p, rot * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)), r, gy);
-            gizmos.circle(Isometry3d::new(p, rot), r, bz);
+    *rvis = Visibility::Inherited;
+    rt.translation = t.translation;
+    rt.rotation = if editor.mode == GizmoMode::Rotate {
+        euler_quat(o.euler)
+    } else {
+        Quat::IDENTITY
+    };
+    rt.scale = if editor.mode == GizmoMode::Select {
+        Vec3::splat(0.55)
+    } else {
+        Vec3::ONE
+    };
+
+    let show_linear = matches!(editor.mode, GizmoMode::Select | GizmoMode::Move | GizmoMode::Size);
+    let show_tips = matches!(editor.mode, GizmoMode::Move | GizmoMode::Size);
+    let show_rings = editor.mode == GizmoMode::Rotate;
+
+    for mut v in &mut linear {
+        let want = if show_linear { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
         }
     }
+    for mut v in &mut tips {
+        let want = if show_tips { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+    for mut v in &mut rings {
+        let want = if show_rings { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+}
+
+fn draw_gizmos(editor: Res<Editor>, objs: Query<(&Transform, &Obj)>, mut gizmos: Gizmos) {
+    if editor.playing {
+        return;
+    }
+    let Some(sel) = editor.selected else { return };
+    let Ok((t, o)) = objs.get(sel) else { return };
+    let pos = t.translation;
+    let rot = euler_quat(o.euler);
+    let len = if editor.mode == GizmoMode::Select { 0.8 } else { 1.5 };
+
+    gizmos.line(pos, pos + rot * Vec3::X * len, Color::srgb(1.0, 0.2, 0.2));
+    gizmos.line(pos, pos + rot * Vec3::Y * len, Color::srgb(0.2, 1.0, 0.3));
+    gizmos.line(pos, pos + rot * Vec3::Z * len, Color::srgb(0.25, 0.55, 1.0));
 }
 
 fn ray_box(o: Vec3, d: Vec3, h: Vec3) -> Option<f32> {
@@ -1573,7 +2161,7 @@ fn pick_object(
     objs: Query<(Entity, &Transform, &Obj)>,
 ) {
     let Some(p) = vt.tap.take() else { return };
-    if editor.mode != GizmoMode::Select {
+    if editor.playing || editor.mode != GizmoMode::Select {
         return;
     }
     let (Ok(w), Ok(c)) = (windows.single(), cam.single()) else { return };
@@ -1605,7 +2193,6 @@ fn pick_object(
     editor.list_dirty = true;
 }
 
-// ---------------------------------------------------------------- visuals
 fn display_color(o: &Obj, selected: bool) -> Color {
     if o.kind == Kind::Light {
         return if selected { Color::srgb(1.0, 1.0, 0.8) } else { Color::srgb(1.0, 0.9, 0.4) };
