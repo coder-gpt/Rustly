@@ -21,7 +21,10 @@ pub fn base_dir() -> PathBuf {
     }
 }
 
-fn unpack_zip_archive(zip_path: &Path, out_dir: &Path) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
+fn unpack_zip_archive(
+    zip_path: &Path,
+    out_dir: &Path,
+) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file)?;
     fs::create_dir_all(out_dir)?;
@@ -61,6 +64,7 @@ pub fn load_zip_model(
     images: &mut Assets<Image>,
 ) -> ExtractedZipModel {
     let candidates = [
+        PathBuf::from("../src/assets/male-character-grey-man.zip"),
         PathBuf::from("src/assets/male-character-grey-man.zip"),
         base_dir().join("src/assets/male-character-grey-man.zip"),
         base_dir().join("male-character-grey-man.zip"),
@@ -89,8 +93,12 @@ pub fn load_zip_model(
                         }
                     }
                     if eye_texture.is_none() {
-                        if let Ok(rel) = ep.strip_prefix("src/assets") {
-                            eye_texture = Some(asset_server.load(rel.to_string_lossy().to_string()));
+                        if let Ok(rel) = ep
+                            .strip_prefix("src/assets")
+                            .or_else(|_| ep.strip_prefix("../src/assets"))
+                        {
+                            eye_texture =
+                                Some(asset_server.load(rel.to_string_lossy().to_string()));
                         }
                     }
                 }
@@ -100,7 +108,10 @@ pub fn load_zip_model(
                         let _ = f.read(&mut buf);
                     }
                 }
-                info!("Unpacked male-character-grey-man.zip -> {}", out_dir.display());
+                info!(
+                    "Unpacked male-character-grey-man.zip -> {}",
+                    out_dir.display()
+                );
             }
             Err(e) => warn!("Failed to unpack male-character-grey-man.zip: {e}"),
         }
