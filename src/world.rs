@@ -1,4 +1,5 @@
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
+use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 use bevy::render::camera::RenderTarget;
 use bevy::render::render_asset::RenderAssetUsages;
@@ -28,6 +29,8 @@ fn default_data(kind: Kind, n: u32) -> ObjectData {
         scale,
         color,
         script: String::new(),
+        can_collide: true,
+        cast_shadow: true,
     }
 }
 
@@ -64,6 +67,8 @@ fn spawn_object(
             color: d.color,
             euler,
             script: d.script.clone(),
+            can_collide: d.can_collide,
+            cast_shadow: d.cast_shadow,
         },
         Mesh3d(mesh),
         MeshMaterial3d(mats.add(m)),
@@ -73,6 +78,9 @@ fn spawn_object(
             scale: Vec3::from(d.scale),
         },
     ));
+    if !d.cast_shadow {
+        e.insert(NotShadowCaster);
+    }
     if d.kind == Kind::Light {
         e.insert(PointLight {
             intensity: 800_000.0,
@@ -142,6 +150,8 @@ fn collect_scene<'a>(it: impl Iterator<Item = (&'a Obj, &'a Transform)>) -> Vec<
         scale: t.scale.to_array(),
         color: o.color,
         script: o.script.clone(),
+        can_collide: o.can_collide,
+        cast_shadow: o.cast_shadow,
     })
     .collect()
 }
