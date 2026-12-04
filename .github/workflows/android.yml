@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: Cargo
+        working-directory: cargo
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,7 +15,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
-          working-directory: Cargo
+          working-directory: cargo
       - name: Install cargo-apk
         run: cargo install cargo-apk
         working-directory: .
@@ -32,4 +32,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: rust-engine-apk
-          path: Cargo/target/release/apk/*.apk
+          path: cargo/target/release/apk/*.apk
