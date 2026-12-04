@@ -5,24 +5,30 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Cargo
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          working-directory: Cargo
       - name: Install cargo-apk
         run: cargo install cargo-apk
+        working-directory: .
       - name: Decode signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"
+        run: echo "$KEYSTORE_BASE64" \vert{} tr -d '[:space:]' \vert{} base64 -d > "$RUNNER_TEMP/release.keystore"
       - name: Build signed APK
         env:
           CARGO_APK_RELEASE_KEYSTORE: ${{ runner.temp }}/release.keystore
           CARGO_APK_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-        run: cargo apk build --lib --release
+        run: cargo apk build --lib --release -j 2
       - uses: actions/upload-artifact@v4
         with:
           name: rust-engine-apk
-          path: target/release/apk/*.apk
+          path: Cargo/target/release/apk/*.apk
