@@ -1,6 +1,6 @@
 [package]
 name = "rust-engine"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 
 [lib]
@@ -47,7 +47,7 @@ opt-level = 3
 package = "com.example.rustengine"
 apk_name = "rust-engine"
 build_targets = ["aarch64-linux-android"]
-assets = "../assets"
+assets = "../src/assets"
 
 [package.metadata.android.sdk]
 min_sdk_version = 26
