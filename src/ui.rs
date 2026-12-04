@@ -1,3 +1,4 @@
+use bevy::pbr::NotShadowCaster;
 use bevy::prelude::*;
 
 use crate::types::{
@@ -293,6 +294,17 @@ pub fn setup_ui(mut commands: Commands) {
                 ..default()
             })
             .with_children(|r| {
+                (refs.collide_btn, refs.collide_label) =
+                    btn(r, "Collide: ON", Tool::ToggleCollide, 128.0);
+                (refs.shadow_btn, refs.shadow_label) =
+                    btn(r, "Shadow: ON", Tool::ToggleShadow, 128.0);
+            });
+            p.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                margin: UiRect::top(Val::Px(2.0)),
+                ..default()
+            })
+            .with_children(|r| {
                 (_, refs.step_label) = btn(r, "Step 0.5", Tool::Step, 64.0);
                 btn(r, "Script", Tool::EditScript, 52.0);
                 btn(r, "Tmpl", Tool::Template, 44.0);
@@ -490,7 +502,12 @@ pub fn fps_counter(time: Res<Time>, mut hud: ResMut<Hud>) {
     }
 }
 
-pub fn tool_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &Tool), Changed<Interaction>>) {
+pub fn tool_buttons(
+    mut commands: Commands,
+    mut editor: ResMut<Editor>,
+    q: Query<(&Interaction, &Tool), Changed<Interaction>>,
+    mut objs: Query<&mut Obj>,
+) {
     for (i, t) in &q {
         if *i != Interaction::Pressed {
             continue;
@@ -530,6 +547,25 @@ pub fn tool_buttons(mut editor: ResMut<Editor>, q: Query<(&Interaction, &Tool), 
             Tool::ListDown => {
                 editor.list_offset += 1;
                 editor.list_dirty = true;
+            }
+            Tool::ToggleCollide => {
+                if let Some(sel) = editor.selected {
+                    if let Ok(mut obj) = objs.get_mut(sel) {
+                        obj.can_collide = !obj.can_collide;
+                    }
+                }
+            }
+            Tool::ToggleShadow => {
+                if let Some(sel) = editor.selected {
+                    if let Ok(mut obj) = objs.get_mut(sel) {
+                        obj.cast_shadow = !obj.cast_shadow;
+                        if obj.cast_shadow {
+                            commands.entity(sel).remove::<NotShadowCaster>();
+                        } else {
+                            commands.entity(sel).insert(NotShadowCaster);
+                        }
+                    }
+                }
             }
         }
     }
@@ -791,6 +827,30 @@ pub fn refresh_ui(
     }
 
     let sel = editor.selected.and_then(|e| objs.get(e).ok());
+
+    let (collide_txt, collide_bg) = match sel {
+        Some((o, _)) if o.can_collide => ("Collide: ON".to_string(), BTN_SEL),
+        Some((o, _)) if !o.can_collide => ("Collide: OFF".to_string(), BTN),
+        _ => ("Collide: -".to_string(), BTN),
+    };
+    set(&mut texts, refs.collide_label, collide_txt);
+    if let Ok(mut bg) = bgs.get_mut(refs.collide_btn) {
+        if bg.0 != collide_bg {
+            bg.0 = collide_bg;
+        }
+    }
+
+    let (shadow_txt, shadow_bg) = match sel {
+        Some((o, _)) if o.cast_shadow => ("Shadow: ON".to_string(), BTN_SEL),
+        Some((o, _)) if !o.cast_shadow => ("Shadow: OFF".to_string(), BTN),
+        _ => ("Shadow: -".to_string(), BTN),
+    };
+    set(&mut texts, refs.shadow_label, shadow_txt);
+    if let Ok(mut bg) = bgs.get_mut(refs.shadow_btn) {
+        if bg.0 != shadow_bg {
+            bg.0 = shadow_bg;
+        }
+    }
 
     set(
         &mut texts,
