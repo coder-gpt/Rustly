@@ -30,6 +30,10 @@ pub const TEMPLATES: [(&str, &str); 5] = [
     ),
 ];
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
     Cube,
@@ -55,6 +59,10 @@ pub struct ObjectData {
     pub scale: [f32; 3],
     pub color: [f32; 3],
     pub script: String,
+    #[serde(default = "default_true")]
+    pub can_collide: bool,
+    #[serde(default = "default_true")]
+    pub cast_shadow: bool,
 }
 
 #[derive(Component, Clone)]
@@ -64,6 +72,22 @@ pub struct Obj {
     pub color: [f32; 3],
     pub euler: Vec3,
     pub script: String,
+    pub can_collide: bool,
+    pub cast_shadow: bool,
+}
+
+impl Default for Obj {
+    fn default() -> Self {
+        Self {
+            name: "Part".to_string(),
+            kind: Kind::Cube,
+            color: [0.7, 0.7, 0.7],
+            euler: Vec3::ZERO,
+            script: String::new(),
+            can_collide: true,
+            cast_shadow: true,
+        }
+    }
 }
 
 #[derive(Component)]
@@ -102,6 +126,8 @@ pub enum Tool {
     ClearScript,
     ListUp,
     ListDown,
+    ToggleCollide,
+    ToggleShadow,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -217,6 +243,10 @@ pub struct UiRefs {
     pub play_label: Entity,
     pub slot_label: Entity,
     pub step_label: Entity,
+    pub collide_btn: Entity,
+    pub collide_label: Entity,
+    pub shadow_btn: Entity,
+    pub shadow_label: Entity,
     pub fps_text: Entity,
     pub name_text: Entity,
     pub script_text: Entity,
@@ -246,6 +276,10 @@ impl Default for UiRefs {
             play_label: p,
             slot_label: p,
             step_label: p,
+            collide_btn: p,
+            collide_label: p,
+            shadow_btn: p,
+            shadow_label: p,
             fps_text: p,
             name_text: p,
             script_text: p,
